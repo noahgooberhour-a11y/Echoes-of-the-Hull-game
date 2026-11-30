@@ -82,10 +82,14 @@ export class Debris {
   constructor(obj, vel, angVel, opts = {}) {
     this.obj = obj; this.vel = vel.clone(); this.ang = angVel.clone();
     this.radius = opts.radius ?? 0.08; this.bounce = opts.bounce ?? 0.3; this.life = opts.life ?? 15;
-    this.age = 0; this.sleep = false; this.onLand = opts.onLand; this.landed = false; this.friction = opts.friction ?? 4;
+    this.age = 0; this.sleep = false; this.onLand = opts.onLand; this.landed = false; this.friction = opts.friction ?? 4; this.twitch = opts.twitch || 0; this.tag = opts.tag;
   }
   step(dt, world) {
     this.age += dt;
+    // severed limbs twitch on the floor for a while before going limp
+    if (this.twitch && this.age < this.twitch && this.landed && Math.random() < dt * 9 * (1 - this.age / this.twitch)) {
+      this.sleep = false; this.ang.set((Math.random() - .5) * 18, (Math.random() - .5) * 18, (Math.random() - .5) * 18); this.vel.y += 0.6 + Math.random() * 0.6; this.vel.x += (Math.random() - .5) * 0.6; this.vel.z += (Math.random() - .5) * 0.6;
+    }
     if (this.sleep) return;
     const o = this.obj;
     this.vel.y -= 9.8 * dt;

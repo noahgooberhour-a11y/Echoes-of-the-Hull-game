@@ -46,7 +46,7 @@ class ParticleSystem {
       this.pos[i * 3] += this.vel[i * 3] * dt; this.pos[i * 3 + 1] += this.vel[i * 3 + 1] * dt; this.pos[i * 3 + 2] += this.vel[i * 3 + 2] * dt;
       if (this.pos[i * 3 + 1] < 0.01) {
         this.pos[i * 3 + 1] = 0.01;
-        if (onFloor && this.flags[i] === 1 && this.vel[i * 3 + 1] < -0.5) { onFloor(this.pos[i * 3], this.pos[i * 3 + 2]); this.flags[i] = 0; }
+        if (onFloor && this.flags[i] && this.vel[i * 3 + 1] < -0.5) { onFloor(this.pos[i * 3], this.pos[i * 3 + 2], this.flags[i]); this.flags[i] = 0; }
         this.vel[i * 3 + 1] *= -0.2; this.vel[i * 3] *= 0.5; this.vel[i * 3 + 2] *= 0.5;
       }
       const f = this.life[i] / this.max[i];
@@ -106,8 +106,19 @@ export class FX {
     this.smoke = new ParticleSystem(scene, 400, THREE.NormalBlending, -0.4, 1.5);
     this.decals = []; this.strands = []; this.debris = []; this.pools = [];
     const splat = T.splatTex();
-    this.bloodMat = new THREE.MeshStandardMaterial({ color: 0x1e3a0a, alphaMap: splat, transparent: true, roughness: 0.12, metalness: 0.1, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, emissive: 0x0a2a02, emissiveIntensity: 0.6 });
+    // alien ichor: dark teal / acid green, wet metallic sheen, bioluminescence that cools over ~10 s
+    this.bloodMat = new THREE.MeshStandardMaterial({ color: 0x041a14, alphaMap: splat, transparent: true, roughness: 0.05, metalness: 0.65, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, emissive: 0x19ff9a, emissiveIntensity: 0.0, envMapIntensity: 2.2 });
     this.scorchMat = new THREE.MeshBasicMaterial({ color: 0x000000, alphaMap: T.scorchTex(), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, opacity: 0.85 });
+    this.wallBloodMat = new THREE.MeshStandardMaterial({ color: 0x041a14, alphaMap: splat, transparent: true, opacity: 0.94, roughness: 0.06, metalness: 0.6, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -3, emissive: 0x19ff9a, emissiveIntensity: 0.0, envMapIntensity: 2.2 });
+    this.ashMat = new THREE.MeshStandardMaterial({ color: 0x050403, alphaMap: splat, transparent: true, opacity: .85, roughness: .95, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 });
+    this.glowing = []; this.sizzles = [];
+    this.footMat = new THREE.MeshStandardMaterial({ color: 0x0a3326, metalness: .5, emissive: 0x0a5a3a, emissiveIntensity: .25, alphaMap: T.footprintTex(), transparent: true, roughness: .2, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, opacity: .85 });
+    this.scratchMat = new THREE.MeshBasicMaterial({ color: 0xc8ccd0, alphaMap: T.scratchTex(), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, opacity: .7 });
+    this.moltenMat = new THREE.MeshBasicMaterial({ color: 0xff7a20, alphaMap: T.moltenTex(), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, polygonOffset: true, polygonOffsetFactor: -4 });
+    this.gibMat = new THREE.MeshPhysicalMaterial({ color: 0x1f4a3a, emissive: 0x0f5a3a, emissiveIntensity: .6, roughness: .25, clearcoat: 1, clearcoatRoughness: .1, metalness: .1 });
+    this.gibMat2 = new THREE.MeshStandardMaterial({ color: 0x23251f, roughness: .45, metalness: .4 });
+    this.gibGeos = [0, 1, 2, 3].map(i => { const g = new THREE.IcosahedronGeometry(0.018 + i * 0.006, 0); const p = g.attributes.position; for (let k = 0; k < p.count; k++) p.setXYZ(k, p.getX(k) * rand(.6, 1.4), p.getY(k) * rand(.5, 1.2), p.getZ(k) * rand(.6, 1.4)); g.computeVertexNormals(); return g; });
+    this.bleeders = []; this.molten = [];
     this.decalGeo = new THREE.PlaneGeometry(1, 1);
     // goo strand instanced segments
     this.gooMat = new THREE.MeshStandardMaterial({ color: 0x2f5a12, emissive: 0x153a05, emissiveIntensity: 0.7, roughness: 0.08, metalness: 0.1, transparent: true, opacity: 0.92 });
@@ -153,41 +164,135 @@ export class FX {
     for (let i = 0; i < 26; i++) { const v = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize().multiplyScalar(rand(1, 4)); if (n) v.addScaledVector(n, 2); this.sparks.emit(p, v, c, 1, rand(0.01, 0.02), rand(0.2, 0.6)); }
     this.glow.emit(p, new THREE.Vector3(), c, 1, 0.5, 0.18);
     for (let i = 0; i < 5; i++) this.smoke.emit(p, new THREE.Vector3(rand(-.2, .2), rand(0, .3), rand(-.2, .2)), new THREE.Color(.15, .13, .12), 0.4, rand(0.08, 0.16), rand(1, 2));
-    if (n) this.decal(p, n, 0.22, this.scorchMat, 12);
+    if (n) { this.decal(p, n, 0.24, this.scorchMat, 45); this.molt(p, n); }
+    this.impulse(p, 1.2, 3.5);
   }
   bloodBurst(p, n = 40, dir = null, speed = 2.5) {
-    const c = new THREE.Color(0.12, 0.26, 0.04);
+    const c = new THREE.Color(0.06, 0.42, 0.28);
     for (let i = 0; i < n; i++) {
       const v = new THREE.Vector3(rand(-1, 1), rand(-0.2, 1.2), rand(-1, 1)).normalize().multiplyScalar(rand(0.2, 1) * speed);
       if (dir) v.addScaledVector(dir, speed * 0.6);
       this.blood.emit(p, v, c, 0.95, rand(0.008, 0.03), rand(0.6, 1.5), Math.random() < 0.25 ? 1 : 0);
     }
   }
-  drip(p) { this.blood.emit(p, new THREE.Vector3(rand(-.05, .05), -0.2, rand(-.05, .05)), new THREE.Color(.12, .26, .04), 0.95, rand(0.006, 0.012), 1.2, 1); }
-  bloodPool(x, z, size = 0.9) {
-    const m = new THREE.Mesh(this.decalGeo, this.bloodMat);
+  drip(p) { this.blood.emit(p, new THREE.Vector3(rand(-.05, .05), -0.2, rand(-.05, .05)), new THREE.Color(.06, .42, .28), 0.95, rand(0.006, 0.012), 1.2, 1); }
+  bloodPool(x, z, size = 0.9, glow = true) {
+    const m = new THREE.Mesh(this.decalGeo, glow && this.glowing.length < 24 ? this.freshMat(this.bloodMat) : this.bloodMat);
     m.rotation.x = -Math.PI / 2; m.rotation.z = Math.random() * 6.28; m.position.set(x, 0.012 + this.pools.length * 0.0004 % 0.008, z);
     m.scale.setScalar(0.05); this.scene.add(m);
     this.pools.push({ m, target: size, age: 0 });
-    if (this.pools.length > 70) { const o = this.pools.shift(); this.scene.remove(o.m); }
+    if (this.pools.length > 60) { const o = this.pools.shift(); this.scene.remove(o.m); }
   }
+  freshMat(base) { const m = base.clone(); m.emissiveIntensity = 0.32; this.glowing.push({ m, base, age: 0, meshes: [] }); return m; }
   decal(p, n, size, mat, life = 30) {
+    if (mat === this.wallBloodMat && this.glowing.length < 24) mat = this.freshMat(mat);
     const m = new THREE.Mesh(this.decalGeo, mat);
     m.position.copy(p).addScaledVector(n, 0.01); m.lookAt(this._v.copy(p).add(n)); m.scale.setScalar(size);
     this.scene.add(m); this.decals.push({ m, life, age: 0 });
-    if (this.decals.length > 60) { const o = this.decals.shift(); this.scene.remove(o.m); }
+    if (this.decals.length > 80) { const o = this.decals.shift(); this.scene.remove(o.m); }
   }
   clear() {
-    [...this.decals, ...this.pools].forEach(d => this.scene.remove(d.m)); this.decals = []; this.pools = [];
+    [...this.decals, ...this.pools, ...this.molten].forEach(d => this.scene.remove(d.m)); this.decals = []; this.pools = []; this.molten = []; this.bleeders = []; this.glowing = []; this.sizzles = [];
     this.debris.forEach(d => this.scene.remove(d.obj)); this.debris = []; this.strands = [];
     [this.sparks, this.glow, this.blood, this.smoke].forEach(p => { p.n = 0; p.geo.setDrawRange(0, 0); });
     this.gooMesh.count = 0;
   }
+  // big wet gore: spray + mist + chunks + splatter thrown onto nearby walls
+  goreBurst(p, dir, scale = 1) {
+    this.bloodBurst(p, Math.floor(80 * scale), dir, 3.2 * scale);
+    for (let i = 0; i < 14 * scale; i++) this.smoke.emit(p, new THREE.Vector3(rand(-.6, .6), rand(-.2, .6), rand(-.6, .6)).addScaledVector(dir || new THREE.Vector3(), .8), new THREE.Color(.06, .3, .2), .45, rand(.04, .1), rand(.5, 1.3));
+    const n = Math.floor(rand(5, 9) * scale);
+    for (let i = 0; i < n; i++) {
+      const m = new THREE.Mesh(this.gibGeos[i % 4], Math.random() < .7 ? this.gibMat : this.gibMat2); m.position.copy(p); m.castShadow = true;
+      const v = new THREE.Vector3(rand(-1, 1), rand(.2, 1.4), rand(-1, 1)).normalize().multiplyScalar(rand(1.5, 4.5) * scale); if (dir) v.addScaledVector(dir, 2);
+      this.addDebris(m, v, new THREE.Vector3(rand(-15, 15), rand(-15, 15), rand(-15, 15)), { radius: .02, bounce: .15, life: 40, tag: 'gib', onLand: d => { this.bloodPool(d.obj.position.x, d.obj.position.z, rand(.1, .25)); if (this.onGibLand) this.onGibLand(d.obj.position); } });
+    }
+    this.splatterWalls(p, 1.6 * scale, Math.floor(6 * scale));
+  }
+  splatterWalls(p, range, count) {
+    if (!this.world) return;
+    for (let i = 0; i < count; i++) {
+      const d = new THREE.Vector3(rand(-1, 1), rand(-.6, .8), rand(-1, 1)).normalize();
+      const h = this.world.raycast(p, d, range);
+      if (h) this.decal(h.point, h.normal, rand(.18, .45) * (1 - h.dist / range * .5), this.wallBloodMat, 90);
+    }
+  }
+  // project a splatter onto whatever is behind the spider along the impact direction
+  projectSplat(p, dir, range = 3) {
+    if (!this.world) return;
+    for (let i = 0; i < 3; i++) {
+      const d = dir.clone().add(new THREE.Vector3(rand(-.35, .35), rand(-.35, .35), rand(-.35, .35))).normalize();
+      const h = this.world.raycast(p, d, range);
+      if (h) this.decal(h.point, h.normal, rand(.35, .7) * (1 - h.dist / range * .4), this.wallBloodMat, 120);
+      else if (d.y < -0.2) { const t = p.y / -d.y; if (t < range) { const q = p.clone().addScaledVector(d, t); this.bloodPool(q.x, q.z, rand(.4, .8)); } }
+    }
+  }
+  // thick fluid droplets: arc with gravity, leave small wet spots that sizzle
+  droplets(p, dir, n = rand(8, 15) | 0) {
+    for (let i = 0; i < n; i++) {
+      const v = new THREE.Vector3(rand(-1, 1), rand(.3, 1.4), rand(-1, 1)).normalize().multiplyScalar(rand(1.5, 3.8)); if (dir) v.addScaledVector(dir, 1.8);
+      this.blood.emit(p, v, new THREE.Color(.07, .5, .32), 1, rand(.018, .035), 2.5, 2);
+    }
+  }
+  sizzle(p) { if (this.sizzles.length >= 10) return; this.sizzles.push({ p: p.clone(), t: 0 }); if (this.onSizzle) this.onSizzle(p); }
+  // pressurised abdomen burst: chunks + a mist of spores
+  sporeBurst(p, dir) {
+    for (let i = 0; i < 70; i++) this.smoke.emit(p.clone().add(new THREE.Vector3(rand(-.05, .05), rand(-.05, .05), rand(-.05, .05))), new THREE.Vector3(rand(-1.6, 1.6), rand(-.3, 1.4), rand(-1.6, 1.6)).addScaledVector(dir || new THREE.Vector3(), .8), new THREE.Color(.25, .6, .35), .35, rand(.05, .12), rand(1.5, 3.5));
+    for (let i = 0; i < 30; i++) this.glow.emit(p, new THREE.Vector3(rand(-1, 1), rand(0, 1.2), rand(-1, 1)), new THREE.Color(.3, 1, .6), .7, rand(.006, .012), rand(1, 2.5));
+  }
+  // flash-burn into embers and smoke (plasma kills)
+  emberBurst(p, dir) {
+    for (let i = 0; i < 90; i++) this.glow.emit(p.clone().add(new THREE.Vector3(rand(-.1, .1), rand(-.05, .1), rand(-.1, .1))), new THREE.Vector3(rand(-1.2, 1.2), rand(.2, 1.8), rand(-1.2, 1.2)).addScaledVector(dir || new THREE.Vector3(), .6), new THREE.Color(1, rand(.35, .6), .1), 1, rand(.005, .012), rand(1, 3));
+    for (let i = 0; i < 26; i++) this.smoke.emit(p, new THREE.Vector3(rand(-.4, .4), rand(.3, 1), rand(-.4, .4)), new THREE.Color(.09, .08, .07), .55, rand(.08, .18), rand(1.5, 3.5));
+    this.glow.emit(p, new THREE.Vector3(), new THREE.Color(1, .7, .3), 1, .5, .15);
+  }
+  // pulsing arterial squirts from a wound for a few seconds
+  addBleeder(getPos, dur) { this.bleeders.push({ getPos, t: 0, dur }); }
+  dustPuff(p, n = 14) { for (let i = 0; i < n; i++) this.smoke.emit(p.clone().add(new THREE.Vector3(rand(-.15, .15), .03, rand(-.15, .15))), new THREE.Vector3(rand(-.9, .9), rand(.05, .4), rand(-.9, .9)), new THREE.Color(.45, .45, .42), .35, rand(.06, .14), rand(.8, 1.8)); }
+  scratch(p, n, v) {
+    const m = new THREE.Mesh(this.decalGeo, this.scratchMat);
+    m.position.copy(p).addScaledVector(n, 0.006); m.lookAt(p.clone().add(n));
+    const t = v.clone().addScaledVector(n, -v.dot(n)).normalize(); const local = t.clone().applyQuaternion(m.quaternion.clone().invert());
+    m.rotateZ(Math.atan2(local.y, local.x)); m.scale.set(rand(.12, .25), .03, 1);
+    this.scene.add(m); this.decals.push({ m, life: 120, age: 0 }); if (this.decals.length > 90) { const o = this.decals.shift(); this.scene.remove(o.m); }
+  }
+  footprint(p, yaw) {
+    const m = new THREE.Mesh(this.decalGeo, this.footMat); m.rotation.set(-Math.PI / 2, 0, yaw); m.position.set(p.x, p.y + 0.013, p.z); m.scale.set(.11, .22, 1);
+    this.scene.add(m); this.decals.push({ m, life: 90, age: 0 }); if (this.decals.length > 90) { const o = this.decals.shift(); this.scene.remove(o.m); }
+  }
+  // glowing molten mark that cools from bright orange (or green) to black char over ~5 s
+  molt(p, n, green = false, size = .09, slash = null) {
+    if (this.molten.length > 40) { const o = this.molten.shift(); this.scene.remove(o.m); }
+    const m = new THREE.Mesh(this.decalGeo, this.moltenMat.clone()); m.position.copy(p).addScaledVector(n, 0.012); m.lookAt(p.clone().add(n)); m.scale.setScalar(size);
+    if (slash) { const t = slash.clone().addScaledVector(n, -slash.dot(n)).normalize(), loc = t.applyQuaternion(m.quaternion.clone().invert()); m.rotateZ(Math.atan2(loc.y, loc.x)); m.scale.set(size * 2.5, size * 0.45, 1); }
+    this.scene.add(m); this.molten.push({ m, age: 0, green });
+    this.decal(p, n, size * 1.8, this.scorchMat, 90);
+  }
+  // shove loose objects (debris, gibs) away from a blast
+  impulse(p, radius, power) {
+    for (const d of this.debris) { const off = d.obj.position.clone().sub(p); const dist = off.length(); if (dist < radius) { d.sleep = false; d.vel.addScaledVector(off.normalize(), power * (1 - dist / radius)).add(new THREE.Vector3(0, power * .4 * (1 - dist / radius), 0)); d.ang.add(new THREE.Vector3(rand(-8, 8), rand(-8, 8), rand(-8, 8))); } }
+  }
+  bloodNear(x, z, r = 0.35) { for (const pl of this.pools) { if (pl.m.scale.x > 0.15 && Math.hypot(pl.m.position.x - x, pl.m.position.z - z) < pl.m.scale.x * 0.45 + r) return true; } return false; }
   strand(getA, getB, opts = {}) { const s = new Strand(getA, getB, opts); this.strands.push(s); return s; }
-  addDebris(obj, vel, ang, opts) { this.scene.add(obj); const d = new Debris(obj, vel, ang, opts); this.debris.push(d); return d; }
+  addDebris(obj, vel, ang, opts) {
+    this.scene.add(obj); const d = new Debris(obj, vel, ang, opts); this.debris.push(d);
+    if (this.debris.length > 70) { const i = this.debris.findIndex(x => x.sleep) ; const o = this.debris.splice(i >= 0 ? i : 0, 1)[0]; this.scene.remove(o.obj); }
+    return d;
+  }
   update(dt) {
+    for (let i = this.bleeders.length - 1; i >= 0; i--) {
+      const b = this.bleeders[i]; b.t += dt; const p = b.getPos(); if (!p || b.t > b.dur) { this.bleeders.splice(i, 1); continue; }
+      const pulse = Math.max(0, Math.sin(b.t * 9)) * (1 - b.t / b.dur);
+      if (Math.random() < pulse * 0.9) this.blood.emit(p, new THREE.Vector3(rand(-.5, .5), rand(.3, 1.4), rand(-.5, .5)).multiplyScalar(pulse * 2.2), new THREE.Color(.07, .45, .3), .95, rand(.008, .02), rand(.6, 1.2), 1);
+    }
+    for (let i = this.molten.length - 1; i >= 0; i--) { const m = this.molten[i]; m.age += dt; const k = Math.max(0, 1 - m.age / 5); m.m.material.opacity = Math.min(1, k * 1.4); if (m.green && m.age < 1.2) m.m.material.color.setRGB(.3 + .6 * (m.age / 1.2), 1 - .4 * (m.age / 1.2), .3 * (1 - m.age / 1.2)); else m.m.material.color.setRGB(1, .15 + .45 * k, .05 * k); if (k <= 0) { this.scene.remove(m.m); this.molten.splice(i, 1); } }
+    for (let i = this.glowing.length - 1; i >= 0; i--) { const g = this.glowing[i]; g.age += dt; g.m.emissiveIntensity = (g.peak ?? 0.32) * Math.max(0, 1 - g.age / 10) * (0.85 + 0.15 * Math.sin(g.age * 3)); if (g.age > 10) this.glowing.splice(i, 1); }
+    for (let i = this.sizzles.length - 1; i >= 0; i--) { const z = this.sizzles[i]; z.t += dt; if (z.t > 4) { this.sizzles.splice(i, 1); continue; } if (Math.random() < dt * 10) this.smoke.emit(z.p.clone().add(new THREE.Vector3(rand(-.03, .03), .01, rand(-.03, .03))), new THREE.Vector3(rand(-.05, .05), rand(.15, .35), rand(-.05, .05)), new THREE.Color(.55, .7, .62), .22 * (1 - z.t / 4), rand(.02, .05), rand(1, 2)); }
     this.sparks.update(dt); this.glow.update(dt); this.smoke.update(dt);
-    this.blood.update(dt, (x, z) => { if (Math.random() < 0.35) this.bloodPool(x, z, rand(0.08, 0.2)); });
+    this.blood.update(dt, (x, z, f) => {
+      if (f === 2) { this.bloodPool(x, z, rand(0.06, 0.14), false); if (Math.random() < 0.35) this.sizzle(new THREE.Vector3(x, 0.01, z)); }
+      else if (Math.random() < 0.35) this.bloodPool(x, z, rand(0.08, 0.2), false);
+    });
     for (const p of this.pools) { if (p.age < 3) { p.age += dt; const s = p.target * (1 - Math.exp(-p.age * 1.6)); p.m.scale.setScalar(Math.max(0.05, s)); } }
     for (let i = this.decals.length - 1; i >= 0; i--) { const d = this.decals[i]; d.age += dt; if (d.age > d.life) { this.scene.remove(d.m); this.decals.splice(i, 1); } }
     // debris

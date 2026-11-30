@@ -30,7 +30,7 @@ export class Lobby {
     const top = new THREE.Mesh(new THREE.BoxGeometry(1.56, 0.05, 0.66), MAT.darkMetal); top.position.set(0, 0.97, -1.1); this.group.add(top);
     const stand = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.35, 0.08), MAT.darkMetal); stand.position.set(0, 1.15, -1.25); this.group.add(stand);
     this.panel = makePanel(1024, 640);
-    this.screen = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.6875), new THREE.MeshBasicMaterial({ map: this.panel.tex }));
+    this.screen = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.6875), new THREE.MeshBasicMaterial({ map: this.panel.tex, toneMapped: false }));
     this.screen.position.set(0, 1.42, -1.22); this.screen.rotation.x = -0.32; this.group.add(this.screen);
     const bezel = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.76, 0.04), MAT.darkMetal); bezel.position.copy(this.screen.position); bezel.rotation.copy(this.screen.rotation); bezel.translateZ(-0.025); this.group.add(bezel);
     const strip = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.02, 0.02), MAT.lightAmber); strip.position.set(0, 0.9, -0.79); this.group.add(strip);
