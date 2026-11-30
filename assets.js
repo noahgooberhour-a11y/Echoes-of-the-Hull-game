@@ -11,9 +11,9 @@ export async function loadAssets(onProgress) {
   const manager = new THREE.LoadingManager();
   // the FBX files reference texture PNGs that were not shipped — swap them for a blank pixel
   manager.setURLModifier(url => /\.(png|jpe?g|tga|tif|bmp|dds)$/i.test(url) && !url.startsWith('data:') && true ? BLANK : url);
-  const files = ['scifienv.fbx', 'biomech_spider.fbx', 'skeleton.fbx', 'quadblaster.fbx', 'scifi_dagger.obj', 'astronaut.glb', 'robot_arm.glb'];
+  const files = ['scifienv.fbx', 'biomech_spider.fbx', 'skeleton.fbx', 'quadblaster.fbx', 'scifi_dagger.obj', 'astronaut.glb', 'robot_arm.glb', 'hangar.obj', 'plasma_gun.obj'];
   // approximate sizes so the bar moves even when the server doesn't send Content-Length
-  const SIZE = { 'scifienv.fbx': 7.5e6, 'biomech_spider.fbx': 0.8e6, 'skeleton.fbx': 2.6e6, 'quadblaster.fbx': 1.2e6, 'scifi_dagger.obj': 0.8e6, 'astronaut.glb': 2.5e6, 'robot_arm.glb': 1.2e6 };
+  const SIZE = { 'hangar.obj': 5.6e6, 'scifienv.fbx': 7.5e6, 'biomech_spider.fbx': 0.8e6, 'skeleton.fbx': 2.6e6, 'quadblaster.fbx': 1.2e6, 'scifi_dagger.obj': 0.8e6, 'astronaut.glb': 2.5e6, 'robot_arm.glb': 1.2e6, 'plasma_gun.obj': 0.93e6 };
   const TOTAL = Object.values(SIZE).reduce((a, b) => a + b, 0);
   const got = {}; let current = '';
   const report = () => { const v = files.reduce((s, f) => s + Math.min(got[f] || 0, SIZE[f]), 0) / TOTAL; onProgress && onProgress(Math.min(0.99, v), current); };
@@ -21,9 +21,9 @@ export async function loadAssets(onProgress) {
     e => { got[f] = e.total ? (e.loaded / e.total) * SIZE[f] : e.loaded; current = f; report(); },
     err => rej(new Error('Could not load ' + f + ' — make sure this file (exact name) is uploaded next to index.html' + (err && err.message ? ' [' + err.message + ']' : '')))))
     .then(r => { got[f] = SIZE[f]; report(); return r; });
-  const [env, spider, skel, qb, dagger, astro, arm] = await Promise.all([
+  const [env, spider, skel, qb, dagger, astro, arm, hangar, pgun] = await Promise.all([
     load(FBXLoader, files[0]), load(FBXLoader, files[1]), load(FBXLoader, files[2]), load(FBXLoader, files[3]),
-    load(OBJLoader, files[4]), load(GLTFLoader, files[5]), load(GLTFLoader, files[6]),
+    load(OBJLoader, files[4]), load(GLTFLoader, files[5]), load(GLTFLoader, files[6]), load(OBJLoader, files[7]), load(OBJLoader, files[8]),
   ]);
   const A = {};
   const step = (name, fn) => { try { return fn(); } catch (e) { console.error(e); throw new Error('Preparing ' + name + ' failed: ' + (e.message || e)); } };
@@ -35,8 +35,43 @@ export async function loadAssets(onProgress) {
   A.knife = step('scifi_dagger.obj', () => prepKnife(dagger));
   A.astronaut = step('astronaut.glb', () => prepAstronaut(astro.scene));
   A.robotArm = step('robot_arm.glb', () => prepArm(arm.scene));
+  A.hangar = step('Corridor.obj', () => prepHangar(hangar));
+  A.plasmaGun = step('plasma_gun.obj', () => prepPlasmaGun(pgun));
   onProgress && onProgress(1, 'done');
   return A;
+}
+
+// ---------- shader enhancements (world-space anti-tiling grime, close-up detail normals, wet fresnel rim) ----------
+export function enhance(mat, { grime = false, detail = 0, rim = null } = {}) {
+  const key = `enh${grime ? 'g' : ''}${detail}${rim ? 'r' : ''}`;
+  const prev = mat.onBeforeCompile;
+  mat.onBeforeCompile = (sh, r) => {
+    if (prev) prev(sh, r);
+    if (grime) {
+      sh.vertexShader = 'varying vec3 vWPos;\n' + sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n vWPos = ( modelMatrix * vec4( transformed, 1.0 ) ).xyz;');
+      sh.fragmentShader = `varying vec3 vWPos;
+float h3(vec3 p){ p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float vn(vec3 x){ vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y), mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z); }
+` + sh.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>
+  { float n = vn(vWPos * 0.35) * 0.65 + vn(vWPos * 1.7) * 0.35;
+    diffuseColor.rgb *= 0.78 + 0.42 * n;
+    diffuseColor.rgb *= mix(0.5, 1.0, smoothstep(0.0, 0.5, vWPos.y)); }`).replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+  roughnessFactor = clamp(roughnessFactor * (0.85 + 0.3 * vn(vWPos * 0.9)), 0.04, 1.0);`);
+    }
+    if (detail) {
+      sh.fragmentShader = sh.fragmentShader.replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+  #if defined( USE_NORMALMAP_TANGENTSPACE )
+  { vec3 dN = texture2D( normalMap, vNormalMapUv * ${detail.toFixed(1)} ).xyz * 2.0 - 1.0; normal = normalize( normal + tbn * vec3( dN.xy * 0.35, 0.0 ) ); }
+  #endif`);
+    }
+    if (rim) {
+      sh.fragmentShader = sh.fragmentShader.replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+  { float fr = pow( 1.0 - abs( dot( normalize( vNormal ), normalize( vViewPosition ) ) ), 3.0 ); totalEmissiveRadiance += vec3(${rim.map(v => v.toFixed(2)).join(',')}) * fr; }`);
+    }
+  };
+  mat.customProgramCacheKey = () => key + (prev ? 'p' : '');
+  return mat;
 }
 
 // ---------- shared materials ----------
@@ -44,15 +79,17 @@ export const MAT = {};
 function makeMaterials() {
   if (MAT.hull) return;
   const hull = T.hullPanel(), floor = T.floorGrate();
-  MAT.hull = new THREE.MeshStandardMaterial({ map: hull.map, bumpMap: hull.bump, bumpScale: 2.5, metalness: .55, roughness: .62, color: 0xb9c4c7, side: THREE.DoubleSide });
-  MAT.hullDark = new THREE.MeshStandardMaterial({ map: hull.map, bumpMap: hull.bump, bumpScale: 2, metalness: .6, roughness: .55, color: 0x6c7478, side: THREE.DoubleSide });
-  MAT.hullRust = new THREE.MeshStandardMaterial({ map: hull.map, bumpMap: hull.bump, bumpScale: 2, metalness: .4, roughness: .8, color: 0xa08470, side: THREE.DoubleSide });
-  MAT.floor = new THREE.MeshStandardMaterial({ map: floor.map, metalness: .6, roughness: .55, color: 0xc0c8cc, side: THREE.DoubleSide });
-  MAT.darkMetal = new THREE.MeshStandardMaterial({ color: 0x24292c, metalness: .8, roughness: .45, side: THREE.DoubleSide });
+  const hs = { map: hull.map, normalMap: hull.normal, roughnessMap: hull.rough, side: THREE.DoubleSide };
+  MAT.hull = new THREE.MeshStandardMaterial({ ...hs, metalness: .72, roughness: .85, color: 0xb2bcbf, envMapIntensity: .9 });
+  MAT.hullDark = new THREE.MeshStandardMaterial({ ...hs, metalness: .75, roughness: .8, color: 0x666e72, envMapIntensity: .9 });
+  MAT.hullRust = new THREE.MeshStandardMaterial({ ...hs, metalness: .45, roughness: .95, color: 0x9a7a62, envMapIntensity: .6 });
+  MAT.floor = new THREE.MeshStandardMaterial({ map: floor.map, normalMap: floor.normal, roughnessMap: floor.rough, metalness: .6, roughness: .75, color: 0xb8c0c4, side: THREE.DoubleSide, envMapIntensity: 1.3 });
+  MAT.darkMetal = new THREE.MeshStandardMaterial({ color: 0x24292c, normalMap: hull.normal, metalness: .9, roughness: .38, side: THREE.DoubleSide, envMapIntensity: 1.2 });
   MAT.rubber = new THREE.MeshStandardMaterial({ color: 0x0c0d0e, metalness: .1, roughness: .9, side: THREE.DoubleSide });
-  MAT.crate = new THREE.MeshStandardMaterial({ map: hull.map, bumpMap: hull.bump, bumpScale: 2, metalness: .45, roughness: .6, color: 0x7f8a62, side: THREE.DoubleSide });
-  MAT.crateOrange = new THREE.MeshStandardMaterial({ map: hull.map, bumpMap: hull.bump, bumpScale: 2, metalness: .45, roughness: .6, color: 0xc0743a, side: THREE.DoubleSide });
-  MAT.tank = new THREE.MeshStandardMaterial({ map: hull.map, metalness: .75, roughness: .4, color: 0x8c979c, side: THREE.DoubleSide });
+  MAT.crate = new THREE.MeshStandardMaterial({ ...hs, metalness: .55, roughness: .8, color: 0x7a845e, envMapIntensity: .8 });
+  MAT.crateOrange = new THREE.MeshStandardMaterial({ ...hs, metalness: .55, roughness: .8, color: 0xb86c34, envMapIntensity: .8 });
+  MAT.tank = new THREE.MeshStandardMaterial({ map: hull.map, normalMap: hull.normal, metalness: .85, roughness: .32, color: 0x8c979c, side: THREE.DoubleSide, envMapIntensity: 1.4 });
+  ['hull', 'hullDark', 'hullRust', 'floor', 'crate', 'crateOrange', 'darkMetal', 'tank'].forEach(k => enhance(MAT[k], { grime: true, detail: k === 'floor' ? 5 : 4 }));
   MAT.lightPanel = new THREE.MeshStandardMaterial({ color: 0xdff6ff, emissive: 0xbfeaff, emissiveIntensity: 2.2, roughness: .4 });
   MAT.lightRed = new THREE.MeshStandardMaterial({ color: 0xff3020, emissive: 0xff2010, emissiveIntensity: 2.5 });
   MAT.lightAmber = new THREE.MeshStandardMaterial({ color: 0xffa040, emissive: 0xff8a20, emissiveIntensity: 2.5 });
@@ -135,27 +172,54 @@ function prepKit(root) {
   kit.corridors.forEach(c => measureCorridor(c));
   return kit;
 }
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
 function measureCorridor(c) {
+  // The kit's corridor sections are closed boxes. Measure the interior, then cut a doorway
+  // through both end walls (along X) so consecutive sections form one continuous tunnel.
   const rc = new THREE.Raycaster(); const g = c.group; g.updateMatrixWorld(true);
   const hit = (o, d) => { rc.set(o, d); rc.far = 10; const h = rc.intersectObject(g, true); return h.length ? h[0].distance : null; };
   const mid = new THREE.Vector3(0, c.size.y * 0.5, 0);
-  let down = hit(mid, new THREE.Vector3(0, -1, 0)); let up = hit(mid, new THREE.Vector3(0, 1, 0));
-  // sample a few points along the length to avoid hitting a single beam
+  const down = hit(mid, new THREE.Vector3(0, -1, 0)), up = hit(mid, new THREE.Vector3(0, 1, 0));
   const floorTop = down != null ? mid.y - down : c.size.y * 0.05;
   const ceil = up != null ? mid.y + up : c.size.y * 0.95;
-  const chest = new THREE.Vector3(0, floorTop + Math.min(1.0, (ceil - floorTop) * 0.55), 0);
-  const fx = [hit(chest, new THREE.Vector3(1, 0, 0)), hit(chest, new THREE.Vector3(-1, 0, 0))];
-  const fz = [hit(chest, new THREE.Vector3(0, 0, 1)), hit(chest, new THREE.Vector3(0, 0, -1))];
-  const freeX = Math.min(fx[0] ?? 99, fx[1] ?? 99), freeZ = Math.min(fz[0] ?? 99, fz[1] ?? 99);
-  if (freeZ > freeX) {
-    // runs along Z: rotate so it runs along X
-    g.children.forEach(ch => ch.geometry.rotateY(Math.PI / 2));
-    const s = c.size.clone(); c.size.set(s.z, s.y, s.x);
-    c.halfWidth = freeX;
-  } else c.halfWidth = freeZ;
-  if (!isFinite(c.halfWidth) || c.halfWidth > c.size.z * 0.5 || c.halfWidth < 0.3) c.halfWidth = c.size.z * 0.38;
-  c.floorTop = floorTop; c.clearance = Math.max(0.8, ceil - floorTop);
-  c.length = c.size.x;
+  const chest = new THREE.Vector3(0, floorTop + Math.min(1.0, (ceil - floorTop) * 0.5), 0);
+  const zp = hit(chest, new THREE.Vector3(0, 0, 1)), zn = hit(chest, new THREE.Vector3(0, 0, -1));
+  let hw = Math.min(zp ?? c.size.z / 2, zn ?? c.size.z / 2);
+  if (!isFinite(hw) || hw < 0.3) hw = c.size.z * 0.4;
+  const halfLen = c.size.x / 2, endDepth = 0.32, zCut = hw - 0.04, yLo = floorTop + 0.015, yHi = ceil - 0.015;
+  g.children.forEach(mesh => {
+    let geo = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry;
+    const pos = geo.attributes.position, names = Object.keys(geo.attributes);
+    const groups = geo.groups.length ? geo.groups : [{ start: 0, count: pos.count, materialIndex: 0 }];
+    const keep = []; const newGroups = [];
+    for (const gr of groups) {
+      const s0 = keep.length;
+      for (let t = gr.start; t < gr.start + gr.count; t += 3) {
+        let inEnd = true, cx = 0, cy = 0, cz = 0;
+        for (let k = 0; k < 3; k++) {
+          const x = pos.getX(t + k), y = pos.getY(t + k), z = pos.getZ(t + k); cx += x / 3; cy += y / 3; cz += z / 3;
+          if (!(Math.abs(x) > halfLen - endDepth && Math.abs(z) < zCut && y > yLo && y < yHi)) inEnd = false;
+        }
+        // big end-wall faces: facing along X, centred in the end zone
+        if (!inEnd && Math.abs(cx) > halfLen - endDepth && Math.abs(cz) < hw * 1.05 && cy > yLo && cy < yHi + 0.2) {
+          _a.fromBufferAttribute(pos, t); _b.fromBufferAttribute(pos, t + 1); _c.fromBufferAttribute(pos, t + 2);
+          const n = _b.sub(_a).cross(_c.sub(_a)); const L = n.length();
+          if (L > 1e-9 && Math.abs(n.x / L) > 0.7) inEnd = true;
+        }
+        if (!inEnd) keep.push(t);
+      }
+      if (keep.length > s0) newGroups.push({ start: s0 * 3, count: (keep.length - s0) * 3, materialIndex: gr.materialIndex });
+    }
+    const out = new THREE.BufferGeometry();
+    for (const n of names) {
+      const a = geo.attributes[n], it = a.itemSize, arr = new a.array.constructor(keep.length * 3 * it);
+      keep.forEach((t, i) => { for (let k = 0; k < 3; k++) for (let j = 0; j < it; j++) arr[(i * 3 + k) * it + j] = a.array[(t + k) * it + j]; });
+      out.setAttribute(n, new THREE.BufferAttribute(arr, it));
+    }
+    newGroups.forEach(gr => out.addGroup(gr.start, gr.count, gr.materialIndex));
+    mesh.geometry = out;
+  });
+  c.halfWidth = hw; c.floorTop = floorTop; c.clearance = Math.max(0.8, ceil - floorTop); c.length = c.size.x;
 }
 
 // ---------- helpers for skinned models ----------
@@ -240,8 +304,9 @@ export function pieceMatrix(mesh, boneIndex, center, out = new THREE.Matrix4()) 
 // ---------- BioMech spider ----------
 function prepSpider(fbx) {
   const skin = T.alienSkin();
-  const mat = new THREE.MeshStandardMaterial({ map: skin.map, emissiveMap: skin.emissive, emissive: 0x6dff3a, emissiveIntensity: 0.9, metalness: .35, roughness: .55, color: 0x9a9a90 });
-  fbx.traverse(o => { if (o.isMesh) { o.material = Array.isArray(o.material) ? o.material.map(() => mat) : mat; o.frustumCulled = false; o.castShadow = false; } });
+  const mat = new THREE.MeshPhysicalMaterial({ map: skin.map, normalMap: skin.normal, normalScale: new THREE.Vector2(1.2, 1.2), emissiveMap: skin.emissive, emissive: 0x6dff3a, emissiveIntensity: 1.0, metalness: .25, roughness: .42, clearcoat: .8, clearcoatRoughness: .25, color: 0xa4a898, envMapIntensity: 1.1, specularIntensity: .45, sheen: .5, sheenColor: new THREE.Color(0x40ffb0), sheenRoughness: .4 });
+  enhance(mat, { detail: 6, rim: [0.06, 0.4, 0.28] });
+  fbx.traverse(o => { if (o.isMesh) { o.material = Array.isArray(o.material) ? o.material.map(() => mat) : mat; o.frustumCulled = false; o.castShadow = true; } });
   const holder = normalizeCharacter(fbx, root => {
     const fl = findBone(root, /fang.*l/i), fr = findBone(root, /fang.*r/i);
     if (!fl && !fr) return null;
@@ -283,12 +348,13 @@ function prepSpider(fbx) {
 // ---------- Skeleton ----------
 function prepSkeleton(fbx) {
   const bone = T.boneTex();
-  const mBone = new THREE.MeshStandardMaterial({ map: bone.map, color: 0xd8ccb0, roughness: .75, metalness: .05 });
-  const mMech = new THREE.MeshStandardMaterial({ color: 0x3a3f44, metalness: .85, roughness: .4 });
-  const mMech2 = new THREE.MeshStandardMaterial({ color: 0x5b3a26, metalness: .7, roughness: .5 });
+  const mBone = enhance(new THREE.MeshStandardMaterial({ map: bone.map, normalMap: bone.normal, color: 0xd8c9a4, roughness: .6, metalness: .0, envMapIntensity: .45 }), { detail: 5 });
+  const rs = T.rustySteel();
+  const mMech = new THREE.MeshStandardMaterial({ map: rs.map, roughnessMap: rs.rough, normalMap: rs.normal, color: 0xffffff, metalness: .92, roughness: .45, envMapIntensity: 1.6 });
+  const mMech2 = new THREE.MeshStandardMaterial({ map: rs.map, roughnessMap: rs.rough, normalMap: rs.normal, color: 0xb08870, metalness: .8, roughness: .55, envMapIntensity: 1.3 });
   const mGlow = new THREE.MeshStandardMaterial({ color: 0x9effc8, emissive: 0x52ffb0, emissiveIntensity: 3 });
   const pick = n => /emiss/i.test(n) ? mGlow : /mechanism_2/i.test(n) ? mMech2 : /mechanism/i.test(n) ? mMech : mBone;
-  fbx.traverse(o => { if (o.isMesh) { o.material = Array.isArray(o.material) ? o.material.map(m => pick(m.name || '')) : pick(o.material.name || ''); o.frustumCulled = false; } });
+  fbx.traverse(o => { if (o.isMesh) { o.material = Array.isArray(o.material) ? o.material.map(m => pick(m.name || '')) : pick(o.material.name || ''); o.frustumCulled = false; o.castShadow = true; } });
   const holder = normalizeCharacter(fbx, root => {
     const foot = findBone(root, /^foot\.?l/i) || findBone(root, /foot/i), toe = findBone(root, /^toe\.?l/i) || findBone(root, /toe/i);
     if (foot && toe) return toe.getWorldPosition(new THREE.Vector3()).sub(foot.getWorldPosition(new THREE.Vector3()));
@@ -302,7 +368,7 @@ function prepSkeleton(fbx) {
 // ---------- QuadBlaster (black, scuffed, bright orange coils) ----------
 function prepBlaster(fbx) {
   const black = T.scuffedBlack();
-  const mBody = new THREE.MeshStandardMaterial({ map: black.map, roughnessMap: black.rough, color: 0xffffff, metalness: .72, roughness: .62 });
+  const mBody = enhance(new THREE.MeshStandardMaterial({ map: black.map, roughnessMap: black.rough, normalMap: black.normal, color: 0xffffff, metalness: .78, roughness: .6, envMapIntensity: 1.3 }), { detail: 6 });
   const mCoil = new THREE.MeshStandardMaterial({ color: 0xff8a2a, emissive: 0xff6a00, emissiveIntensity: 2.6, metalness: .3, roughness: .35 });
   const mMuzzle = new THREE.MeshStandardMaterial({ color: 0x2a1a10, emissive: 0xff5a00, emissiveIntensity: 1.2, metalness: .6, roughness: .4 });
   fbx.updateMatrixWorld(true);
@@ -338,7 +404,6 @@ function prepBlaster(fbx) {
 
 // ---------- SciFi dagger ----------
 function prepKnife(obj) {
-  const kt = T.knifeTex();
   const geos = []; obj.updateMatrixWorld(true);
   obj.traverse(o => { if (o.isMesh) geos.push(o.geometry.clone().applyMatrix4(o.matrixWorld)); });
   const geo = geos[0];
@@ -360,41 +425,83 @@ function prepKnife(obj) {
   hc.divideScalar(Math.max(1, n)); hc.y = bb.min.y + size.y * 0.14;
   geo.translate(-hc.x, -hc.y, -hc.z);
   geo.computeBoundingBox(); bb = geo.boundingBox;
-  // colours: rubber grip, gunmetal guard, steel blade with hazard ring
-  const col = new Float32Array(pos.count * 3);
-  for (let i = 0; i < pos.count; i++) {
-    const t = (pos.getY(i) - bb.min.y) / (bb.max.y - bb.min.y);
-    let r, g2, b;
-    if (t < 0.3) { r = .1; g2 = .105; b = .11; if (t > 0.26) { r = .9; g2 = .42; b = .1; } }
-    else if (t < 0.4) { r = .3; g2 = .32; b = .34; }
-    else { r = .85; g2 = .88; b = .9; }
-    col[i * 3] = r; col[i * 3 + 1] = g2; col[i * 3 + 2] = b;
-  }
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  if (!geo.attributes.normal) geo.computeVertexNormals();
+  // split into grip / guard / blade material groups
+  geo.computeVertexNormals();
   if (!geo.attributes.uv) boxUV(geo, 8);
-  const mat = new THREE.MeshStandardMaterial({ map: kt.map, vertexColors: true, metalness: .8, roughness: .32 });
-  const mesh = new THREE.Mesh(geo, mat);
+  const H = bb.max.y - bb.min.y, tri = pos.count / 3, order = [[], [], []];
+  for (let t = 0; t < tri; t++) {
+    const yc = (pos.getY(t * 3) + pos.getY(t * 3 + 1) + pos.getY(t * 3 + 2)) / 3, f = (yc - bb.min.y) / H;
+    order[f < 0.3 ? 0 : f < 0.4 ? 1 : 2].push(t);
+  }
+  const ng = new THREE.BufferGeometry();
+  for (const n of Object.keys(geo.attributes)) {
+    const at = geo.attributes[n], it = at.itemSize, arr = new Float32Array(pos.count * it); let w = 0;
+    for (const lst of order) for (const t of lst) for (let k = 0; k < 3; k++) for (let j = 0; j < it; j++) arr[w++] = at.array[(t * 3 + k) * it + j];
+    ng.setAttribute(n, new THREE.BufferAttribute(arr, it));
+  }
+  let st = 0; order.forEach((l, i) => { ng.addGroup(st * 3, l.length * 3, i); st += l.length; });
+  const kt = T.knifeTextures();
+  const mGrip = new THREE.MeshStandardMaterial({ map: kt.grip, normalMap: kt.gripN, color: 0xffffff, metalness: .35, roughness: .7, envMapIntensity: .6 });
+  const mGuard = new THREE.MeshStandardMaterial({ map: kt.guard, color: 0xffffff, metalness: .9, roughness: .3, envMapIntensity: 1.2 });
+  const bladeMat = new THREE.MeshStandardMaterial({ map: kt.blade, emissiveMap: kt.bladeE, emissive: 0x39ff6a, emissiveIntensity: 2.2, color: 0x9fffb8, metalness: .6, roughness: .18, envMapIntensity: 1.4 });
+  const mesh = new THREE.Mesh(ng, [mGrip, mGuard, bladeMat]); mesh.castShadow = true;
   const g = new THREE.Group(); g.add(mesh);
-  return { template: g, tipY: bb.max.y, buttY: bb.min.y, bladeStart: bb.min.y + (bb.max.y - bb.min.y) * 0.4 };
+  g.userData.bladeMat = bladeMat;
+  return { template: g, bladeMat, tipY: bb.max.y, buttY: bb.min.y, bladeStart: bb.min.y + (bb.max.y - bb.min.y) * 0.4 };
 }
 
 // ---------- Astronaut (rigged offline by our tool) ----------
 function prepAstronaut(scene) {
-  scene.traverse(o => { if (o.isMesh) { o.frustumCulled = false; if (o.material) { o.material.side = THREE.FrontSide; } } });
+  scene.traverse(o => { if (o.isMesh) { o.frustumCulled = false; o.castShadow = true; if (o.material) { o.material.side = THREE.FrontSide; o.material.envMapIntensity = .7; } } });
   return { template: scene };
+}
+
+// ---------- Hangar corridor (Corridor.obj): the spawn hall ----------
+function prepHangar(obj) {
+  makeMaterials();
+  const pick = n => /light/i.test(n) ? MAT.lightPanel : /^material$/i.test(n) ? MAT.lightAmber : /paving/i.test(n) ? MAT.floor : /metal2|plates/i.test(n) ? MAT.hullDark : /metall3/i.test(n) ? MAT.hullRust : MAT.hull;
+  const g = new THREE.Group();
+  obj.updateMatrixWorld(true);
+  obj.traverse(o => {
+    if (!o.isMesh) return;
+    const geo = o.geometry.clone().applyMatrix4(o.matrixWorld);
+    if (!geo.attributes.normal) geo.computeVertexNormals();
+    boxUV(geo, 0.45);
+    const mats = Array.isArray(o.material) ? o.material.map(m => pick(m.name || '')) : pick(o.material.name || '');
+    const m = new THREE.Mesh(geo, mats); m.receiveShadow = true; g.add(m);
+  });
+  const box = new THREE.Box3().setFromObject(g);
+  return { group: g, box };
 }
 
 // ---------- Robot arm (from the .blend) ----------
 function prepArm(scene) {
   const rm = T.robotMetal();
-  const mArm = new THREE.MeshStandardMaterial({ map: rm.map, metalness: .85, roughness: .38, color: 0xd5d8dc });
-  const mJoint = new THREE.MeshStandardMaterial({ color: 0x2c2f33, metalness: .9, roughness: .3 });
+  const mArm = enhance(new THREE.MeshStandardMaterial({ map: rm.map, normalMap: rm.normal, metalness: .85, roughness: .34, color: 0xd5d8dc, envMapIntensity: 1.3 }), { detail: 6 });
+  const mJoint = new THREE.MeshStandardMaterial({ color: 0x2c2f33, metalness: .9, roughness: .3, envMapIntensity: 1.2 });
   scene.traverse(o => {
     if (o.isMesh) {
-      o.material = o.material && o.material.name === 'Robo_Hands' ? mJoint : mArm;
+      o.material = o.material && o.material.name === 'Robo_Hands' ? mJoint : mArm; o.castShadow = true;
       if (o.geometry && !o.geometry.attributes.uv) boxUV(o.geometry, 6);
     }
   });
-  return { template: scene, mArm, mJoint };
+  return { template: scene, full: scene, mArm, mJoint };
+}
+
+// Plasma_Gun.obj: barrel along -X, grip at +X, up +Y (Blender units). Bake into the weapon frame:
+// barrel -Z, up +Y, origin at the pistol-grip fist centre, ~0.53 m long.
+export function prepPlasmaGun(obj) {
+  const S = 0.058, fist = new THREE.Vector3(3.8, 0.5, 0);
+  const out = {};
+  obj.traverse(o => {
+    if (!o.isMesh) return;
+    const g = o.geometry.clone();
+    g.translate(-fist.x, -fist.y, -fist.z); g.rotateY(-Math.PI / 2); g.scale(S, S, S);
+    if (!g.attributes.normal) g.computeVertexNormals();
+    g.computeBoundingBox(); g.computeBoundingSphere();
+    const n = o.name || '';
+    if (n.includes('000')) out.drum = g; else if (n.includes('002')) out.trigger = g; else out.body = g;
+  });
+  if (!out.body) throw new Error('gun body mesh missing');
+  return out;
 }

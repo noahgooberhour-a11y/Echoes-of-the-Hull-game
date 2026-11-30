@@ -1,6 +1,7 @@
 // Procedural hull layout assembled from the scifienv.fbx kit: random turns, branches, rooms and corridors
 import * as THREE from 'three';
 import { MAT } from './assets.js';
+import * as T from './textures.js';
 import { mulberry32 } from './util.js';
 import { World, NavGrid } from './physics.js';
 
@@ -38,6 +39,15 @@ function box(w, h, d, mat, uvScale = 0.5) {
   return new THREE.Mesh(geo, mat);
 }
 
+// faint volumetric light shaft under a ceiling fixture (additive cone with vertical falloff)
+let beamMat = null;
+export function lightShaft(group, pos, H, color = 0xbfe6ff, w = 0.55) {
+  if (!beamMat) beamMat = new THREE.MeshBasicMaterial({ map: T.beamTex(), color: 0xffffff, transparent: true, opacity: 0.16, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide, fog: true });
+  const m = beamMat.clone(); m.color.setHex(color);
+  const geo = new THREE.CylinderGeometry(w * 0.35, w * 1.6, H - 0.1, 16, 1, true); geo.translate(0, -(H - 0.1) / 2, 0);
+  const cone = new THREE.Mesh(geo, m); cone.position.set(pos.x, H - 0.06, pos.z); cone.renderOrder = 5; group.add(cone);
+  return cone;
+}
 // builds one room shell (floor, ceiling, walls with door openings) + colliders
 export function buildRoomShell(kit, M, world, center, R, H, doors, rng, group, opts = {}) {
   const half = R / 2, T = 0.35;
@@ -111,6 +121,7 @@ export function buildRoomShell(kit, M, world, center, R, H, doors, rng, group, o
   const lp = [[-R * 0.22, 0], [R * 0.22, 0]];
   lp.forEach(([ox, oz]) => {
     const f = box(1.2, 0.06, 0.28, opts.lightMat || MAT.lightPanel); f.position.set(center.x + ox, H - 0.03, center.z + oz); group.add(f);
+    lightShaft(group, new THREE.Vector3(center.x + ox, 0, center.z + oz), H, opts.lightMat === MAT.lightRed ? 0xff4030 : 0xbfe6ff);
     lights.push(new THREE.Vector3(center.x + ox, H - 0.25, center.z + oz));
   });
   return lights;
@@ -135,7 +146,7 @@ export function addRail(kit, world, group, a, b) {
   world.addRail(a, b);
 }
 
-export function buildLevel(kit, seed, nPlayers) {
+export function buildLevel(kit, seed, nPlayers, hangar = null) {
   const rng = mulberry32(seed);
   const M = kitMetrics(kit);
   const R = M.R, H = M.H, P = R + M.corrLen;
@@ -182,6 +193,7 @@ export function buildLevel(kit, seed, nPlayers) {
     }
     if (attempts > 50) break;
   }
+  if (hangar) rooms[0].dirs.add(2); // doorway from the airlock into the spawn hangar
   const path = rooms.filter(r => r.type !== 'nest');
   path[path.length - 1].type = 'core';
   path[Math.floor(path.length * 0.5)].type = 'armory';
@@ -197,7 +209,7 @@ export function buildLevel(kit, seed, nPlayers) {
     r.group = g; r.lights = lights;
     r.seg = { id: segments.length, kind: 'room', room: r, group: g, rect: { x0: r.center.x - R / 2, x1: r.center.x + R / 2, z0: r.center.z - R / 2, z1: r.center.z + R / 2 }, nbr: [] };
     segments.push(r.seg);
-    decorateRoom(kit, M, world, r, rng, g);
+    decorateRoom(kit, M, world, r, rng, g, !!hangar);
   });
   // corridors
   const corridors = [];
@@ -241,14 +253,20 @@ export function buildLevel(kit, seed, nPlayers) {
       (r.corr = r.corr || {})[d] = seg; (o.corr = o.corr || {})[(d + 2) % 4] = seg;
     });
   });
+  // ---- spawn hangar (Corridor.obj) bolted onto the airlock's back wall ----
+  let hg = null;
+  if (hangar) hg = buildHangar(hangar, rooms[0], M, R, world, root, segments, allLights, kit, rng);
   // ---- nav grid ----
   let minX = 1e9, minZ = 1e9, maxX = -1e9, maxZ = -1e9;
   rooms.forEach(r => { minX = Math.min(minX, r.center.x - R); maxX = Math.max(maxX, r.center.x + R); minZ = Math.min(minZ, r.center.z - R); maxZ = Math.max(maxZ, r.center.z + R); });
+  if (hg) { minX = Math.min(minX, hg.seg.rect.x0 - 1); minZ = Math.min(minZ, hg.seg.rect.z0 - 1); maxZ = Math.max(maxZ, hg.seg.rect.z1 + 1); }
   const nav = new NavGrid(minX, minZ, maxX, maxZ, 0.5);
   rooms.forEach(r => nav.markRect(r.center.x - R / 2 + 0.45, r.center.z - R / 2 + 0.45, r.center.x + R / 2 - 0.45, r.center.z + R / 2 - 0.45));
   corridors.forEach(c => { const q = c.rect, sh = 0.3; if (c.dir === 0) nav.markRect(q.x0 - 0.6, q.z0 + sh, q.x1 + 0.6, q.z1 - sh); else nav.markRect(q.x0 + sh, q.z0 - 0.6, q.x1 - sh, q.z1 + 0.6); });
+  if (hg) nav.markRect(hg.seg.rect.x0 + 0.4, hg.seg.rect.z0 + 0.35, rooms[0].center.x - R / 2 + 0.5, hg.seg.rect.z1 - 0.35);
   world.boxes.forEach(b => { if (b.tag === 'prop') nav.markRect(b.min.x - 0.3, b.min.z - 0.3, b.max.x + 0.3, b.max.z + 0.3, 0); });
-  const level = { root, world, nav, rooms, path, segments, corridors, lights: allLights, M, R, H, P, seed };
+  root.traverse(o => { if (o.isMesh && ![].concat(o.material).some(m => m.blending === THREE.AdditiveBlending)) o.receiveShadow = true; });
+  const level = { root, world, nav, rooms, path, segments, corridors, lights: allLights, M, R, H, P, seed, hangar: hg };
   level.segmentAt = (x, z) => {
     for (const s of segments) { const q = s.rect; if (x >= q.x0 - 0.05 && x <= q.x1 + 0.05 && z >= q.z0 - 0.05 && z <= q.z1 + 0.05) return s; }
     return null;
@@ -256,7 +274,70 @@ export function buildLevel(kit, seed, nPlayers) {
   return level;
 }
 
-function decorateRoom(kit, M, world, r, rng, g) {
+function crateLabel() {
+  const c = document.createElement('canvas'); c.width = 512; c.height = 184; const x = c.getContext('2d');
+  x.fillStyle = 'rgba(0,0,0,0)'; x.fillRect(0, 0, 512, 184);
+  x.fillStyle = '#d8a530'; for (let i = 0; i < 12; i++) { x.beginPath(); x.moveTo(i * 48, 0); x.lineTo(i * 48 + 24, 0); x.lineTo(i * 48 - 10, 30); x.lineTo(i * 48 - 34, 30); x.fill(); }
+  x.fillStyle = '#e8e2d0'; x.font = 'bold 54px monospace'; x.fillText('DXF-RG  SMG', 40, 92);
+  x.font = 'bold 26px monospace'; x.fillStyle = '#ff6a3a'; x.fillText('HANGAR DEFENCE ONLY', 60, 140);
+  x.fillStyle = '#9fb'; x.font = '18px monospace'; x.fillText('BIOMETRIC LOCK · BAY 01', 110, 172);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+function buildHangar(hangar, air, M, R, world, root, segments, allLights, kit, rng) {
+  const g = new THREE.Group(); root.add(g);
+  const b = hangar.box, C = air.center;
+  const openX = b.min.x, closedX = b.max.x; // the OBJ's open end is at min x
+  const mesh = hangar.group.clone(); mesh.rotation.y = Math.PI;
+  const wallX = C.x - R / 2 - 0.35; // outer face of the airlock's back wall
+  mesh.position.set(wallX + openX, 0, C.z); // rotY(pi): x -> -x
+  g.add(mesh);
+  const x0 = wallX - (closedX - openX), x1 = wallX, hw = 2.95;
+  // colliders: side walls + sealed end
+  world.addBox((x0 + x1) / 2, 2, C.z + hw + 0.3, x1 - x0, 4, 0.6); world.addBox((x0 + x1) / 2, 2, C.z - hw - 0.3, x1 - x0, 4, 0.6);
+  world.addBox(x0 - 0.05, 2, C.z, 0.6, 4, 2 * hw + 1);
+  // filler bulkhead around the airlock doorway (covers the taller hangar cross-section)
+  const dw = M.outerW, dh = M.outerH, Hh = b.max.y + 0.1, Wh = (b.max.z - b.min.z) + 0.3;
+  const fm = MAT.hullDark, fx = x1 - 0.12;
+  const side = (Wh - dw) / 2;
+  [[C.z - dw / 2 - side / 2, side, Hh, Hh / 2], [C.z + dw / 2 + side / 2, side, Hh, Hh / 2], [C.z, dw, Hh - dh, dh + (Hh - dh) / 2]].forEach(([z, w, h, y]) => { const m = box(0.24, h, w, fm); m.position.set(fx, y, z); g.add(m); world.addBox(fx, y, z, 0.24, h, w); });
+  const strip = box(0.04, 0.05, dw * 0.8, MAT.lightAmber); strip.position.set(fx - 0.14, dh + 0.18, C.z); g.add(strip);
+  // lights along the hall (some emergency red)
+  for (let x = x0 + 3; x < x1 - 1; x += 4.4) { const red = rng() < 0.25; allLights.push({ pos: new THREE.Vector3(x, 3.0, C.z), color: red ? 0xff3322 : 0xbfe6ff }); if (!red) lightShaft(g, new THREE.Vector3(x, 0, C.z), 3.3, 0xbfe6ff, 0.7); }
+  // crew spawn at the sealed end, a bench with a dagger in front of each player
+  const fwd = new THREE.Vector3(1, 0, 0);
+  air.forward = fwd; air.playerSpawns = []; air.knifeSpots = [];
+  for (let k = 0; k < 3; k++) {
+    const lat = (k - 1) * 1.6;
+    const sp = new THREE.Vector3(x0 + 1.8, 0, C.z + lat); air.playerSpawns.push(sp);
+    const bench = new THREE.Vector3(sp.x + 0.8, 0, sp.z);
+    const tb = box(0.45, 0.9, 0.7, MAT.hullDark); tb.position.set(bench.x, 0.45, bench.z); g.add(tb);
+    const top = box(0.5, 0.04, 0.74, MAT.darkMetal); top.position.set(bench.x, 0.92, bench.z); g.add(top);
+    const st = box(0.03, 0.02, 0.6, MAT.lightAmber); st.position.set(bench.x - 0.26, 0.86, bench.z); g.add(st);
+    world.addBox(bench.x, 0.45, bench.z, 0.45, 0.9, 0.7, 'prop');
+    air.knifeSpots.push(new THREE.Vector3(bench.x, 0.96, bench.z));
+  }
+  // where the opening swarm comes from
+  const vents = [];
+  for (let i = 0; i < 10; i++) { const x = x0 + 12 + (i / 9) * (x1 - x0 - 16); const ceil = i % 2 === 0; vents.push({ pos: new THREE.Vector3(x, ceil ? 3.4 : 0, C.z + (rng() - 0.5) * 4.6), ceiling: ceil }); }
+  // DXF weapons crate in front of the doorway into the airlock: SMGs + spare plasma canisters on top
+  const cx = x1 - 1.9, cz = C.z, cw = 0.7, cl = 1.3, chh = 0.78;
+  const crate = new THREE.Group(); crate.position.set(cx, 0, cz); g.add(crate);
+  const cb = box(cw, chh, cl, MAT.hullDark); cb.position.y = chh / 2; crate.add(cb);
+  for (const sz of [-1, 1]) { const rib = box(cw + 0.04, chh + 0.02, 0.06, MAT.darkMetal); rib.position.set(0, chh / 2, sz * (cl / 2 - 0.03)); crate.add(rib); }
+  for (const sx of [-1, 1]) { const band = box(0.02, 0.06, cl * 0.9, MAT.lightAmber); band.position.set(sx * (cw / 2 + 0.005), chh - 0.12, 0); crate.add(band); }
+  const lid = box(cw, 0.04, cl, MAT.darkMetal); lid.position.set(-cw / 2 - 0.02, chh + 0.33, 0); lid.rotation.z = 1.25; crate.add(lid);
+  const foam = box(cw - 0.06, 0.02, cl - 0.06, new THREE.MeshStandardMaterial({ color: 0x15181a, roughness: 1 })); foam.position.y = chh + 0.005; crate.add(foam);
+  const sign = new THREE.Mesh(new THREE.PlaneGeometry(0.5, 0.18), new THREE.MeshBasicMaterial({ map: crateLabel(), transparent: true })); sign.position.set(-cw / 2 - 0.006, chh * 0.55, 0); sign.rotation.y = -Math.PI / 2; crate.add(sign);
+  allLights.push({ pos: new THREE.Vector3(cx, 1.6, cz), color: 0x60ffd8, dim: true });
+  world.addBox(cx, chh / 2, cz, cw, chh, cl, 'prop');
+  const smgSpots = [-0.4, 0, 0.4].map(dz => new THREE.Vector3(cx + 0.08, chh + 0.04, cz + dz));
+  const canSpots = []; for (let i = 0; i < 8; i++) canSpots.push(new THREE.Vector3(cx - 0.22, chh + 0.035, cz - 0.52 + i * 0.15));
+  const seg = { id: segments.length, kind: 'hangar', group: g, rect: { x0, x1, z0: C.z - hw, z1: C.z + hw }, nbr: [air.seg] };
+  air.seg.nbr.push(seg); segments.push(seg);
+  return { seg, vents, center: new THREE.Vector3((x0 + x1) / 2, 0, C.z), type: 'hangar', idx: 0, x0, x1, crate: new THREE.Vector3(cx, chh, cz), smgSpots, canSpots };
+}
+
+function decorateRoom(kit, M, world, r, rng, g, hasHangar) {
   const R = M.R, H = M.H, c = r.center, half = R / 2;
   const free = d => !r.dirs.has(d);
   r.vents = []; r.spawn = [];
@@ -303,7 +384,7 @@ function decorateRoom(kit, M, world, r, rng, g) {
   }
   if (!r.vents.length) r.vents.push({ pos: c.clone().add(new THREE.Vector3(1, 0, 1)), ceiling: false });
   // airlock: player spawns and a knife bench in front of each player
-  if (r.type === 'airlock') {
+  if (r.type === 'airlock' && !hasHangar) {
     const out = [...r.dirs][0] ?? 0;
     const fx = DX[out], fz = DZ[out], rx = -fz, rz = fx;
     r.forward = new THREE.Vector3(fx, 0, fz);

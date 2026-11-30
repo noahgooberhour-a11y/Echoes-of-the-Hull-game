@@ -5,9 +5,21 @@ import { buildLevel } from './level.js';
 import { FX } from './fx.js';
 import { Audio } from './audio.js';
 import { LocalPlayer, DesktopInput, XRInput, slotPose } from './player.js';
-import { Knife, Blaster, Bolt } from './weapons.js';
+import { Knife, Blaster, Bolt, SMG, SmgBolt, Canister, setWeaponContext } from './weapons.js';
 import { EnemyManager } from './enemies.js';
 import { RemotePlayer } from './avatar.js';
+import { SLOTS } from './player.js';
+
+// ---- gritty, desaturated sci-fi horror grade (teal shadows / amber highlights), applied in every material ----
+THREE.ShaderChunk.tonemapping_fragment = THREE.ShaderChunk.tonemapping_fragment + `
+#if defined( TONE_MAPPING )
+{ vec3 c = gl_FragColor.rgb; float l = dot( c, vec3( 0.299, 0.587, 0.114 ) );
+  c = mix( vec3( l ), c, 0.74 );
+  c += vec3( -0.012, 0.004, 0.018 ) * ( 1.0 - l ) + vec3( 0.03, 0.012, -0.02 ) * l;
+  c = ( c - 0.5 ) * 1.06 + 0.5;
+  gl_FragColor.rgb = max( c, 0.0 ); }
+#endif
+`;
 import { Net } from './net.js';
 import { Lobby } from './lobby.js';
 import { rand, clamp, segPointDist, segSegDist } from './util.js';
@@ -20,6 +32,22 @@ class Mission {
     this.G = G; const L = G.level;
     this.enc = L.rooms.filter(r => r.type !== 'airlock').map(r => ({ room: r, triggered: false }));
     this.queue = []; this.ambushT = rand(35, 55); this.done = false; this.started = 0; this.spawnT = 0;
+    // the spawn hangar: a spider swarm pours in shortly after the crew arrives
+    if (L.hangar) {
+      const hg = L.hangar, n = G.roster.length;
+      const cnt = 6 + 3 * (n - 1);
+      // the swarm is held back until someone arms a DXF SMG from the crate by the door (or 35 s pass)
+      this.hangarWave = [];
+      for (let i = 0; i < cnt; i++) { const v = hg.vents[i % hg.vents.length]; const q = { type: 'spider', vent: v, room: hg, at: G.time + 35 + i * 0.55, i }; this.queue.push(q); this.hangarWave.push(q); }
+      this.waveArmed = false;
+      setTimeout(() => { if (G.mission === this && !this.waveArmed) G.player.message('WEAPONS CRATE', 'DXF plasma SMGs by the airlock door · hangar defence only', 6, '#60ffd8'); }, 4500);
+    }
+  }
+  armWave() {
+    if (this.waveArmed || !this.hangarWave) return; this.waveArmed = true;
+    const G = this.G, hg = G.level.hangar;
+    for (const q of this.hangarWave) q.at = Math.min(q.at, G.time + 3.5 + q.i * 0.55);
+    setTimeout(() => { if (G.mission === this) { Audio.play('alarm', hg.center.clone().setY(2.5)); G.player.message('MOVEMENT DETECTED', 'Vents breached — hold the hangar', 4, '#ff3a2a'); } }, 1500);
   }
   remaining() { return this.enc.filter(e => !e.triggered).length + this.queue.length + this.G.enemies.aliveCount; }
   trigger(enc) {
@@ -79,19 +107,48 @@ class Game {
     R.setPixelRatio(Math.min(devicePixelRatio, 1.5)); R.setSize(innerWidth, innerHeight);
     R.outputColorSpace = THREE.SRGBColorSpace; R.toneMapping = THREE.ACESFilmicToneMapping; R.toneMappingExposure = 1.15;
     R.localClippingEnabled = true; R.xr.enabled = true; R.xr.setReferenceSpaceType('local-floor');
+    R.shadowMap.enabled = true; R.shadowMap.type = THREE.PCFSoftShadowMap;
     $('game').appendChild(R.domElement);
     this.scene = new THREE.Scene(); this.scene.background = new THREE.Color(0x020405); this.scene.fog = new THREE.FogExp2(0x04080a, 0.06);
     this.camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.03, 120);
     addEventListener('resize', () => { this.camera.aspect = innerWidth / innerHeight; this.camera.updateProjectionMatrix(); R.setSize(innerWidth, innerHeight); });
-    this.scene.add(new THREE.HemisphereLight(0x5b7a86, 0x15100c, 0.55));
+    this.scene.add(new THREE.HemisphereLight(0x4d6a76, 0x120d0a, 0.6));
+    this.scene.environment = this.makeEnvironment();
     // helmet flashlight
-    this.flash = new THREE.SpotLight(0xe8f4ff, 38, 18, 0.5, 0.55, 1.4); this.flash.position.set(0.05, 0.08, 0);
+    this.flash = new THREE.SpotLight(0xe8f4ff, 55, 18, 0.5, 0.55, 1.4); this.flash.position.set(0.05, 0.08, 0);
     this.flash.target.position.set(0, -0.15, -1); this.camera.add(this.flash); this.camera.add(this.flash.target);
+    this.flash.castShadow = true; this.flash.shadow.mapSize.set(1024, 1024); this.flash.shadow.camera.near = 0.2; this.flash.shadow.camera.far = 14; this.flash.shadow.bias = -0.0008; this.flash.shadow.normalBias = 0.02;
+    this.knifeLight = new THREE.PointLight(0x40ff70, 0, 2.2, 1.6); this.scene.add(this.knifeLight);
     this.roomLights = [0, 1, 2].map(() => { const l = new THREE.PointLight(0xbfe6ff, 0, 9, 1.5); this.scene.add(l); return l; });
-    this.boltLight = new THREE.PointLight(0xff7a20, 0, 7, 1.5); this.scene.add(this.boltLight);
+    this.boltLights = [0, 1, 2].map(() => { const l = new THREE.PointLight(0xff7a20, 0, 6, 1.5); this.scene.add(l); return l; });
+    this.muzzleLight = new THREE.PointLight(0xffa040, 0, 5, 1.5); this.scene.add(this.muzzleLight);
+    this.hitStopT = 0;
     this.state = 'loading'; this.time = 0; this.localId = 1; this.players = []; this.remotes = new Map(); this.items = []; this.bolts = [];
     this.roster = [1]; this.audio = Audio; this.net = new Net(this); this.xr = false; this.clock = new THREE.Clock(); this.poseT = 0;
   }
+  // dark industrial reflection environment: black hull with a few cold strip lights and warm emergency lamps
+  makeEnvironment() {
+    const env = new THREE.Scene();
+    const room = new THREE.Mesh(new THREE.BoxGeometry(12, 6, 12), new THREE.MeshBasicMaterial({ color: 0x07090a, side: THREE.BackSide })); env.add(room);
+    const strip = (x, y, z, w, h, d, c, i) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshBasicMaterial({ color: new THREE.Color(c).multiplyScalar(i) })); m.position.set(x, y, z); env.add(m); };
+    strip(0, 2.9, 0, 3, .1, .6, 0xbfe6ff, 2.2); strip(-3, 2.9, 3, 2, .1, .4, 0xbfe6ff, 1.6); strip(3, 2.9, -3, 2, .1, .4, 0xbfe6ff, 1.6);
+    strip(5.9, 1.5, 0, .1, .3, 3, 0xff8a2a, 1.4); strip(-5.9, 1.2, -2, .1, .2, 2, 0xff3020, 1.0); strip(0, -2.9, 0, 8, .1, 8, 0x1a2024, 1);
+    const pm = new THREE.PMREMGenerator(this.renderer);
+    const rt = pm.fromScene(env, 0.03); pm.dispose();
+    return rt.texture;
+  }
+  // surface-aware footsteps (+ bloody footprints after stepping through gore)
+  playStep(pos, vol, who) {
+    const L = this.level; let kind = 'stepGrate';
+    if (pos.y > 0.1) kind = 'stepCrate';
+    else if (L) { const seg = L.segmentAt(pos.x, pos.z); if (seg && (seg.kind === 'corridor' || seg.kind === 'hangar')) kind = 'stepHollow'; }
+    if (this.fx.bloodNear(pos.x, pos.z)) { kind = 'stepWet'; who.bloodySteps = 8; }
+    Audio.play(kind, pos.clone().setY(Math.max(0.02, pos.y)), { vol });
+    if (who.bloodySteps > 0) { who.bloodySteps--; who.stepSide = -(who.stepSide || 1); const yaw = who.bodyYaw ?? 0; const off = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw)).multiplyScalar(0.1 * who.stepSide); this.fx.footprint(pos.clone().add(off), yaw); }
+  }
+  // how long a player has stayed within ~0.6 m (used by flanking AI)
+  playerStill(p) { return p._stillT || 0; }
+  trackStillness(dt) { for (const p of this.players) { if (!p._anchor) p._anchor = p.head.clone(); if (Math.hypot(p.head.x - p._anchor.x, p.head.z - p._anchor.z) > 0.6) { p._anchor.copy(p.head); p._stillT = 0; } else p._stillT = (p._stillT || 0) + dt; } }
   async boot() {
     try {
       window.__gameStarted = true;
@@ -102,6 +159,10 @@ class Game {
   }
   async finishBoot() {
     this.fx = new FX(this.scene, null);
+    this.fx.onGibLand = p => Audio.play('gibLand', p, { vol: .5 });
+    this.fx.onSizzle = p => Audio.play('sizzle', p, { vol: .3 });
+    setWeaponContext(this);
+    Audio.occlude = pos => { if (!this.world || !this.player) return 0; const h = this.player.head, d = new THREE.Vector3().subVectors(pos, h); const L = d.length(); if (L < 0.5) return 0; d.divideScalar(L); const hit = this.world.raycast(h, d, L - 0.3); return hit ? 1 : 0; };
     this.player = new LocalPlayer(this); this.scene.add(this.player.rig); this.players = [this.player];
     this.enemies = new EnemyManager(this);
     this.lobby = new Lobby(this); this.scene.add(this.lobby.group);
@@ -187,7 +248,7 @@ class Game {
     this.cleanupMission();
     this.state = 'mission'; this.roster = roster; this.seed = seed;
     this.lobby.group.visible = false;
-    this.level = buildLevel(this.assets.kit, seed, roster.length);
+    this.level = buildLevel(this.assets.kit, seed, roster.length, this.assets.hangar);
     this.scene.add(this.level.root); this.world = this.level.world; this.fx.world = this.world;
     this.enemies.clear(); this.enemies.nextId = 1;
     this.mission = new Mission(this);
@@ -202,15 +263,45 @@ class Game {
       b.obj.position.copy(sp); b.obj.rotation.set(0, Math.random() * 6.28, Math.PI / 2, 'YXZ'); b.obj.position.y = sp.y - 0.05;
       this.scene.add(b.obj); this.items.push(b);
     });
+    // DXF plasma SMGs + spare canisters on the weapons crate by the hangar's airlock door
+    const hg = this.level.hangar;
+    if (hg) {
+      roster.forEach((pid, i) => { const g = new SMG(this.assets, 'smg' + i); g.home = hg.smgSpots[i].clone(); this.placeHome(g); this.scene.add(g.obj); this.items.push(g); });
+      const nc = Math.min(hg.canSpots.length, 2 + roster.length * 2);
+      for (let i = 0; i < nc; i++) { const c = this.spawnCanister('can' + i, hg.canSpots[i], null, 1); c.home = hg.canSpots[i].clone(); this.placeHome(c); }
+    }
     const idx = Math.max(0, roster.indexOf(this.localId));
     this.player.spawnAt(air.playerSpawns[idx], air.forward);
-    this.player.holster = { knife: null, blaster: null };
+    SLOTS.forEach(sl => this.player.holster[sl] = null);
     this.players.forEach(p => { p.alive = true; p.hp = 100; p.latchedBy = null; });
     // 50% chance of spawning with the cybernetic arm
     this.player.setRobot(Math.random() < 0.5 ? (Math.random() < 0.5 ? 'left' : 'right') : null);
     Audio.play('airlock', null);
     this.player.message('ECHOES OF THE HULL', this.player.robotSide ? 'Cybernetic arm online · Purge every alien' : 'Take your dagger · Purge every alien', 6);
-    this.foundBlaster = false; this.endT = 0;
+    this.foundBlaster = false; this.foundSMG = false; this.endT = 0;
+  }
+  spawnCanister(id, p, q, level) {
+    const c = new Canister(id); c.level = level; c.obj.position.copy(p); if (q) c.obj.quaternion.copy(q);
+    this.scene.add(c.obj); this.items.push(c); c.born = this.time; return c;
+  }
+  removeItem(it) { this.scene.remove(it.obj); this.items = this.items.filter(i => i !== it); if (it.hum) { it.hum.stop(); it.hum = null; } }
+  placeHome(it) {
+    it.obj.position.copy(it.home); it.vel.set(0, 0, 0); it.ang.set(0, 0, 0); it.resting = true; it.state = 'world'; it.holder = null; it.hasSmooth = false;
+    if (it.type === 'smg') { it.obj.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -Math.PI / 2); it.layFlat(); it.obj.position.y += 0.03; }
+    else { it.obj.quaternion.identity(); it.obj.position.y += 0.058; }
+    it.obj.updateMatrixWorld(true);
+  }
+  inHangar(p, margin = 0) {
+    const hg = this.level && this.level.hangar; if (!hg) return true;
+    const r = hg.seg.rect; return p.x > r.x0 - margin && p.x < r.x1 + 0.25 + margin && p.z > r.z0 - margin && p.z < r.z1 + margin;
+  }
+  // the DXF is biometrically bound to the hangar: carried out, it is recalled to its crate
+  recallSMG(it) {
+    for (const h of Object.values(this.player.hands)) { if (h.held === it) { h.held = null; const o = this.player.other(h); o.support = false; o.rackGrab = null; } }
+    for (const k of SLOTS) if (this.player.holster[k] === it) this.player.holster[k] = null;
+    this.placeHome(it); it.firing = false;
+    this.fx.sparkBurst(it.obj.position, 20, null, new THREE.Color(.4, 1, .9), 1.5); Audio.play('vent', it.obj.position);
+    this.net.event({ e: 'item', id: it.id, st: 'world', p: it.obj.position.toArray(), q: it.obj.quaternion.toArray(), v: [0, 0, 0] });
   }
   cleanupMission() {
     if (this.level) { this.scene.remove(this.level.root); this.level = null; }
@@ -218,7 +309,7 @@ class Game {
     this.bolts.forEach(b => b.kill()); this.bolts = [];
     if (this.enemies) this.enemies.clear();
     if (this.fx) this.fx.clear && this.fx.clear();
-    if (this.player) this.player.holster = { knife: null, blaster: null };
+    if (this.player) SLOTS.forEach(sl => this.player.holster[sl] = null);
     if (this.player) for (const h of Object.values(this.player.hands)) { h.held = null; h.spider = null; h.leg = null; h.legGrab = null; h.support = false; h.rail = null; }
     this.mission = null;
   }
@@ -235,6 +326,11 @@ class Game {
   objectiveText() {
     if (this.state !== 'mission') return 'AWAITING CREW';
     const hasB = this.items.some(i => i.type === 'blaster' && i.holder === this.localId);
+    if (this.level && this.level.hangar && this.inHangar(this.player.head)) {
+      const hasS = this.items.some(i => i.type === 'smg' && i.holder === this.localId);
+      if (this.mission && !this.mission.waveArmed) return 'ARM UP AT THE CRATE';
+      if (hasS && this.mission && this.enemies.aliveCount + this.mission.queue.length > 0) return 'HOLD THE HANGAR';
+    }
     return hasB ? 'PURGE THE HULL' : 'FIND THE QUADBLASTER';
   }
   // ---------------- players ----------------
@@ -264,16 +360,41 @@ class Game {
     Audio.play('clang', p, { vol: 1.2 }); Audio.play('spark', p);
   }
   applyBlock(sk) { sk.setState('blocked'); sk.vel.set(-Math.sin(sk.yaw), 0, -Math.cos(sk.yaw)).multiplyScalar(2.2); }
-  damageEnemy(e, dmg, d, stun) {
-    if (!this.net.isHost) { this.net.event({ e: 'hit', id: e.id, dmg, d: d.toArray(), stun }); return; }
+  damageEnemy(e, dmg, d, stun, part) {
+    if (!this.net.isHost) { this.net.event({ e: 'hit', id: e.id, dmg, d: d.toArray(), stun, part }); return; }
     if (!e.alive) return;
     e.hp -= dmg;
     if (e.hp <= 0) this.enemies.kill(e, 'bones', { d: d.toArray() });
+    else if (part === 'organ') { e.stun(d, 2.6); e.state = 'blocked'; e.t = 0; Audio.play('roar', e.obj.position, { vol: .9 }); }
     else if (stun) { e.stun(d, 3.4); Audio.play('growl', e.obj.position, { vol: .8 }); }
   }
+  // weak point: stabbing / shooting the exposed organs
+  organHit(e, p, d, kind) {
+    Audio.play('squelch', p, { vol2: 1.4, vary: .3 }); Audio.play('stab', p);
+    for (let i = 0; i < 40; i++) this.fx.blood.emit(p, new THREE.Vector3(rand(-1, 1), rand(-.2, 1.2), rand(-1, 1)).normalize().multiplyScalar(rand(.5, 2.5)).addScaledVector(d, 1.2), new THREE.Color(.22, .02, .03), .95, rand(.008, .022), rand(.6, 1.4), Math.random() < .3 ? 2 : 0);
+    e.organHurt = 1.5;
+    if (kind === 'plasma' || kind === 'knife') {
+      // cauterised: sizzling steam and a glowing seared wound
+      for (let i = 0; i < 30; i++) this.fx.smoke.emit(p, new THREE.Vector3(rand(-.3, .3), rand(.4, 1), rand(-.3, .3)), new THREE.Color(.8, .78, .75), .3, rand(.03, .08), rand(1, 2.2));
+      for (let i = 0; i < 16; i++) this.fx.glow.emit(p, new THREE.Vector3(rand(-.5, .5), rand(0, .6), rand(-.5, .5)), kind === 'plasma' ? new THREE.Color(1, .5, .1) : new THREE.Color(.4, 1, .5), .9, .008, .8);
+      Audio.play('cauterize', p);
+    }
+  }
+  hitStop(t) { this.hitStopT = Math.max(this.hitStopT, t); }
   onKill(e) { }
   // ---------------- plasma ----------------
-  fireBolt(p, d, local, owner) {
+  fireBolt(p, d, local, owner, kind) {
+    if (kind === 'smg') {
+      this.smgN = (this.smgN || 0) + 1;
+      const b = new SmgBolt(this.scene, p, d, local, owner, this.smgN % 3 === 0); this.bolts.push(b);
+      Audio.play('smgZip', p, { vary: .1 });
+      this.fx.glow.emit(p, new THREE.Vector3(), new THREE.Color(.5, 1, .95), 1, 0.08, 0.05);
+      for (let i = 0; i < 4; i++) this.fx.sparks.emit(p, d.clone().multiplyScalar(rand(1, 4)).add(new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1))), new THREE.Color(.6, 1, .9), 1, 0.006, 0.1);
+      if (local) this.net.event({ e: 'bolt', p: p.toArray(), d: d.toArray(), k: 'smg' });
+      this.boltFlash = 0.75 + Math.random() * 0.25; this.boltFlashPos = p.clone(); this.muzzleLight.color.setHex(Math.random() < .5 ? 0x9ffff0 : 0x50ffd0);
+      return;
+    }
+    this.muzzleLight.color.setHex(0xffa040);
     this.bolts.push(new Bolt(this.scene, p, d, local, owner));
     Audio.play('plasma', p);
     this.fx.glow.emit(p, new THREE.Vector3(), new THREE.Color(1, .55, .15), 1, 0.12, 0.08);
@@ -285,6 +406,8 @@ class Game {
     const H = this.level ? this.level.H : 3;
     for (const b of this.bolts) {
       if (b.dead) continue;
+      if (b.kind === 'smg') { this.updateSmgBolt(b, dt); continue; }
+      b.animate(dt);
       b.life -= dt; if (b.life <= 0) { b.kill(); continue; }
       const step = b.speed * dt, prev = b.pos.clone(), next = b.pos.clone().addScaledVector(b.dir, step);
       // enemies
@@ -292,33 +415,112 @@ class Game {
       for (const e of this.enemies.list) {
         if (!e.alive) continue;
         if (e.type === 'spider') { const c = e.worldCenter(_v); if (segPointDist(prev, next, c) < 0.17) { const t = c.distanceTo(prev); if (t < hitD) { hitD = t; hitE = e; } } }
-        else for (const [s0, s1, r] of e.hitSegments()) if (segSegDist(prev, next, s0, s1) < r + 0.03) { const t = s0.distanceTo(prev); if (t < hitD + 1) { hitD = Math.min(hitD, t); hitE = e; } break; }
+        else { const oc = e.hitOrgan && e.hitOrgan(prev, next, 0.12); if (oc) { const t = oc.distanceTo(prev); if (t < hitD + 1) { hitD = Math.min(hitD, t); hitE = e; b.organ = oc; } continue; }
+          for (const [s0, s1, r] of e.hitSegments()) if (segSegDist(prev, next, s0, s1) < r + 0.03) { const t = s0.distanceTo(prev); if (t < hitD + 1) { hitD = Math.min(hitD, t); hitE = e; } break; } }
       }
       const wall = this.world.raycast(prev, b.dir, step);
-      if (wall && (!hitE || wall.dist < hitD)) { this.fx.plasmaSplash(wall.point, wall.normal); Audio.play('plasmaHit', wall.point); b.kill(); continue; }
+      if (wall && (!hitE || wall.dist < hitD)) { this.fx.plasmaSplash(wall.point, wall.normal); this.blastPush(wall.point); Audio.play('plasmaHit', wall.point); Audio.play('crackle', wall.point); b.kill(); continue; }
       if (hitE) {
         const at = prev.clone().addScaledVector(b.dir, Math.min(hitD, step));
-        this.fx.plasmaSplash(at, null); Audio.play('plasmaHit', at);
+        this.fx.plasmaSplash(at, null); this.blastPush(at); Audio.play('plasmaHit', at);
         if (b.local) {
           if (hitE.type === 'spider') this.enemies.kill(hitE, 'plasma', { d: b.dir.toArray() });
-          else { this.damageEnemy(hitE, 26, b.dir.clone(), true); this.fx.sparkBurst(at, 20, b.dir.clone().negate(), new THREE.Color(.9, 1, .8), 3); Audio.play('boneRattle', at); }
+          else if (b.organ) { this.damageEnemy(hitE, 52, b.dir.clone(), true, 'organ'); this.organHit(hitE, b.organ, b.dir.clone(), 'plasma'); }
+          else { this.damageEnemy(hitE, 26, b.dir.clone(), true); this.fx.sparkBurst(at, 20, b.dir.clone().negate(), new THREE.Color(.9, 1, .8), 3); this.fx.molt(at, b.dir.clone().negate(), false, 0.05); Audio.play('boneRattle', at); Audio.play('crackle', at); }
         }
         b.kill(); continue;
       }
       b.pos.copy(next); b.mesh.position.copy(next);
+      if (this.net.isHost) for (const e of this.enemies.list) { if (e.type !== 'spider' || !e.alive || !e.dodge) continue; const c = e.worldCenter(_v); const ahead = c.clone().sub(next); if (ahead.dot(b.dir) > 0 && ahead.length() < 4 && segPointDist(next, next.clone().addScaledVector(b.dir, 4), c) < 0.9 && Math.random() < 0.035) e.dodge(new THREE.Vector3().crossVectors(b.dir, new THREE.Vector3(0, 1, 0)).multiplyScalar(Math.random() < .5 ? 1 : -1)); }
       if (next.y < 0.01 || next.y > H) { this.fx.plasmaSplash(next, new THREE.Vector3(0, next.y < 1 ? 1 : -1, 0)); Audio.play('plasmaHit', next); b.kill(); }
     }
     this.bolts = this.bolts.filter(b => !b.dead);
   }
+  // comet bolts from the DXF: rake molten pockmarks, splash ichor, ricochet off the skeleton's steel arm
+  updateSmgBolt(b, dt) {
+    b.animate(dt);
+    b.life -= dt; if (b.life <= 0) { b.kill(); return; }
+    const H = this.level ? this.level.H : 3;
+    const step = b.speed * dt, prev = b.pos.clone(), next = b.pos.clone().addScaledVector(b.dir, step);
+    b.ignoreT = (b.ignoreT || 0) - dt;
+    let hitE = null, hitD = step, organ = null, metal = null;
+    for (const e of this.enemies.list) {
+      if (!e.alive || (b.ignore === e && b.ignoreT > 0)) continue;
+      if (e.type === 'spider') { const c = e.worldCenter(_v); if (segPointDist(prev, next, c) < 0.15) { const t = c.distanceTo(prev); if (t < hitD + 0.15) { hitD = Math.min(t, step); hitE = e; organ = null; metal = null; } } }
+      else {
+        const oc = e.hitOrgan && e.hitOrgan(prev, next, 0.09); if (oc) { const t = oc.distanceTo(prev); if (t < hitD + 0.5) { hitD = Math.min(hitD, t); hitE = e; organ = oc; metal = null; } continue; }
+        const segs = e.hitSegments();
+        for (let k = 0; k < segs.length; k++) { const [s0, s1, r] = segs[k]; if (segSegDist(prev, next, s0, s1) < r + 0.02) { const t = Math.min(step, s0.distanceTo(prev)); if (t < hitD + 0.5) { hitD = Math.min(hitD, t); hitE = e; organ = null; metal = k === 2 ? [s0, s1] : null; } break; } }
+      }
+    }
+    // supersonic snap as it passes close to walls, enemies or a teammate's head
+    if (!b.snapped && b.t > 0.03) {
+      let near = this.world.surfaceDist(next, 0.6) < 0.35;
+      if (!near) for (const e of this.enemies.list) if (e.alive && segPointDist(prev, next, e.type === 'spider' ? e.worldCenter(_v) : _v.copy(e.obj.position).setY(1.2)) < 0.7) { near = true; break; }
+      if (!near && !b.local && segPointDist(prev, next, this.player.head) < 0.8) near = true;
+      if (near) { Audio.play('snap', next, { vary: .15 }); b.snapped = true; }
+    }
+    const wall = this.world.raycast(prev, b.dir, step);
+    if (wall && (!hitE || wall.dist < hitD)) {
+      this.fx.molt(wall.point, wall.normal, false, 0.028 + Math.random() * 0.02);
+      const refl = b.dir.clone().reflect(wall.normal);
+      this.fx.sparkBurst(wall.point, 12, refl, new THREE.Color(1, .75, .35), 3.2);
+      this.fx.glow.emit(wall.point, new THREE.Vector3(), new THREE.Color(.5, 1, .9), .8, .1, .08);
+      Audio.play('plasmaHit', wall.point, { vol: .35, vary: .2 }); if (Math.random() < .4) Audio.play('crackle', wall.point, { vol: .5 });
+      b.kill(); return;
+    }
+    if (hitE) {
+      const at = prev.clone().addScaledVector(b.dir, hitD);
+      if (metal) {
+        // steel arm: grazing hits (30%) glance off; molten scoring + sparks either way
+        const ax = metal[1].clone().sub(metal[0]).normalize();
+        const rel = at.clone().sub(metal[0]); const n = rel.sub(ax.clone().multiplyScalar(rel.dot(ax))).normalize();
+        if (n.dot(b.dir) > 0) n.negate();
+        const graze = Math.abs(n.dot(b.dir)) < 0.55;
+        this.fx.sparkBurst(at, 22, b.dir.clone().reflect(n), new THREE.Color(1, .8, .4), 4);
+        for (let i = 0; i < 6; i++) this.fx.glow.emit(at, new THREE.Vector3(rand(-.4, .4), rand(-.2, .4), rand(-.4, .4)), new THREE.Color(1, .5, .1), .9, .006, .9);
+        if (graze && Math.random() < 0.3) {
+          b.dir.reflect(n).normalize(); b.pos.copy(at).addScaledVector(n, 0.05); b.ignore = hitE; b.ignoreT = 0.15; b.life = Math.min(b.life, 0.6);
+          b.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), b.dir); b.side.crossVectors(b.dir, new THREE.Vector3(0, 1, 0)).normalize(); b.up.crossVectors(b.side, b.dir).normalize();
+          Audio.play('ricochet', at, { vary: .2 }); Audio.play('clank', at, { vol: .5 });
+          if (b.local) this.damageEnemy(hitE, 2, b.dir.clone(), false);
+          return;
+        }
+        Audio.play('clank', at, { vol: .7 }); Audio.play('sizzle', at, { vol: .5 });
+        if (b.local) this.damageEnemy(hitE, 5, b.dir.clone(), false);
+        b.kill(); return;
+      }
+      // direct hit: ichor splash droplets
+      this.fx.droplets(at, b.dir.clone(), 6 + (Math.random() * 5 | 0));
+      this.fx.glow.emit(at, new THREE.Vector3(), new THREE.Color(.5, 1, .9), .9, .12, .08);
+      Audio.play('plasmaHit', at, { vol: .5, vary: .2 });
+      if (b.local) {
+        if (hitE.type === 'spider') { hitE.smgHits = (hitE.smgHits || 0) + 1; if (hitE.smgHits >= 2) this.enemies.kill(hitE, 'plasma', { d: b.dir.toArray() }); else { Audio.play('screech', at, { vol: .6 }); if (this.net.isHost && hitE.dodge) hitE.dodge(new THREE.Vector3().crossVectors(b.dir, new THREE.Vector3(0, 1, 0))); } }
+        else if (organ) { this.damageEnemy(hitE, 20, b.dir.clone(), Math.random() < .35, 'organ'); this.organHit(hitE, organ, b.dir.clone(), 'plasma'); }
+        else { this.damageEnemy(hitE, 8, b.dir.clone(), Math.random() < .15); this.fx.sparkBurst(at, 8, b.dir.clone().negate(), new THREE.Color(.9, 1, .8), 2); Audio.play('boneRattle', at, { vol: .6 }); }
+      }
+      b.kill(); return;
+    }
+    b.pos.copy(next);
+    if (next.y < 0.01 || next.y > H) { const n = new THREE.Vector3(0, next.y < 1 ? 1 : -1, 0); this.fx.molt(next.clone().setY(next.y < 1 ? 0.005 : H), n, false, 0.035); this.fx.sparkBurst(next, 10, b.dir.clone().reflect(n), new THREE.Color(1, .75, .35), 3); Audio.play('plasmaHit', next, { vol: .3 }); b.kill(); }
+  }
+  blastPush(p) {
+    for (const it of this.items) { if (it.state !== 'world') continue; const off = it.obj.position.clone().sub(p); const d = off.length(); if (d < 1.3) { it.resting = false; it.vel.addScaledVector(off.normalize(), 3 * (1 - d / 1.3)).add(new THREE.Vector3(0, 1.2, 0)); it.ang.set(rand(-6, 6), rand(-6, 6), rand(-6, 6)); } }
+    for (const e of this.enemies.list) { if (e.alive || !e.body) continue; const off = e.obj.position.clone().sub(p); const d = off.length(); if (d < 1.5) { e.body.vel.addScaledVector(off.normalize(), 3.5 * (1 - d / 1.5)).add(new THREE.Vector3(0, 1.5, 0)); e.body.ang.add(new THREE.Vector3(rand(-6, 6), rand(-6, 6), rand(-6, 6))); } }
+  }
   // ---------------- items (remote holders / physics) ----------------
   updateItems(dt) {
     for (const it of this.items) {
-      if (it.state === 'world') it.physics(dt, this.world);
+      if (it.state === 'world') {
+        it.physics(dt, this.world);
+        const sp = it.vel.length();
+        if (!it.resting && sp > 3) for (const e of this.enemies.list) { if (e.type === 'spider' && e.alive && e.state !== 'held' && e.worldCenter(_v).distanceTo(it.obj.position) < 0.18) { this.enemies.kill(e, 'crush', { d: it.vel.clone().normalize().toArray(), f: sp * 1.2 }); it.vel.multiplyScalar(0.4); } }
+      }
       else if (it.holder !== this.localId) {
         const r = this.remotes.get(it.holder); if (!r) continue;
         const entry = (r.items || []).find(e => e[0] === it.id);
         if (!entry) continue;
-        if (entry[1] === 'hk' || entry[1] === 'hb') { slotPose(it.type, r.head, r.bodyYaw, it.obj.position, it.obj.quaternion); }
+        if (String(entry[1]).startsWith('s:')) { slotPose(entry[1].slice(2), it.type, r.head, r.bodyYaw, it.obj.position, it.obj.quaternion); }
         else {
           const h = r.hands[entry[1]]; if (!h) continue;
           if (it.type === 'knife') { it.grip = entry[2] || 'fwd'; it.flipT = 1; }
@@ -327,8 +529,20 @@ class Game {
         it.obj.updateMatrixWorld(true);
         if (it.update) it.update(dt);
       }
-      if (it.type === 'blaster' && it.state === 'world') it.update(dt);
+      if ((it.type === 'blaster' || it.type === 'smg' || it.type === 'canister') && it.state === 'world') it.update(dt);
+      if (it.type === 'smg' && it.state === 'held' && this.mission && !this.mission.waveArmed) this.mission.armWave();
+      if (it.type === 'smg' && it.holder === this.localId && !this.foundSMG) { this.foundSMG = true; this.player.message('DXF PLASMA SMG', 'Off-hand on foregrip: −70% recoil · A/X: burst/auto · B/Y: drop canister · rack handle to clear', 7, '#60ffd8'); }
       if (it.type === 'blaster' && it.holder === this.localId && !this.foundBlaster) { this.foundBlaster = true; this.player.message('QUADBLASTER ACQUIRED', 'Trigger: plasma · 5 shots then 10s cooldown · B/Y: vent', 6); }
+    }
+  }
+  // DXF housekeeping: weapons left outside the hangar return to the crate, spent canisters fade out
+  hangarItems() {
+    if (!this.level || !this.level.hangar) return;
+    for (const it of this.items.slice()) {
+      if (it.type === 'smg') {
+        if (it.state === 'world' && it.resting && !this.inHangar(it.obj.position) && it.home) this.placeHome(it);
+        else if (it.holder === this.localId && it.state !== 'world' && !this.inHangar(this.player.head, 0.6)) { this.recallSMG(it); this.player.message('DXF RECALLED', 'Biometric lock: the SMG stays in the hangar', 3, '#ff6a3a'); }
+      } else if (it.type === 'canister' && !it.home && it.state === 'world' && it.level < 0.05 && this.time - it.born > 25) this.removeItem(it);
     }
   }
   // ---------------- networking ----------------
@@ -338,7 +552,7 @@ class Game {
     const hp = s => { const x = P.hands[s]; const g = x.glove.group; return [g.position.x, g.position.y, g.position.z, g.quaternion.x, g.quaternion.y, g.quaternion.z, g.quaternion.w, ...x.glove.cur].map(n => +n.toFixed(3)); };
     const it = [];
     for (const s of ['left', 'right']) { const x = P.hands[s]; if (x.held) it.push([x.held.id, s, x.held.grip || '']); }
-    if (P.holster.knife) it.push([P.holster.knife.id, 'hk']); if (P.holster.blaster) it.push([P.holster.blaster.id, 'hb']);
+    for (const sl of SLOTS) if (P.holster[sl]) it.push([P.holster[sl].id, 's:' + sl]);
     const sp = []; for (const s of ['left', 'right']) { const x = P.hands[s]; if (x.spider) sp.push([x.spider.id, ...x.spider.obj.position.toArray(), ...x.spider.obj.quaternion.toArray()].map((n, i) => i ? +n.toFixed(3) : n)); }
     this.net.send({ t: 'pose', id: this.localId, h: [h.x, h.y, h.z, q.x, q.y, q.z, q.w].map(n => +n.toFixed(3)), l: hp('left'), r: hp('right'), by: +P.bodyYaw.toFixed(3), hp: Math.round(P.hp), al: P.alive ? 1 : 0, it, sp, rb: P.robotSide || '' });
   }
@@ -378,12 +592,14 @@ class Game {
         if (m.st === 'held' || m.st === 'holster') {
           // someone else grabbed it: make sure we let go
           for (const h of Object.values(this.player.hands)) if (h.held === it) h.held = null;
-          for (const k of ['knife', 'blaster']) if (this.player.holster[k] === it) this.player.holster[k] = null;
+          for (const k of SLOTS) if (this.player.holster[k] === it) this.player.holster[k] = null;
           it.state = m.st; it.holder = m.by; it.side = m.side;
         } else { it.obj.position.fromArray(m.p); it.obj.quaternion.fromArray(m.q); it.drop(new THREE.Vector3().fromArray(m.v)); }
         break;
       }
-      case 'bolt': this.fireBolt(new THREE.Vector3().fromArray(m.p), new THREE.Vector3().fromArray(m.d), false, m.from); break;
+      case 'bolt': this.fireBolt(new THREE.Vector3().fromArray(m.p), new THREE.Vector3().fromArray(m.d), false, m.from, m.k); break;
+      case 'can': { if (this.items.some(i => i.id === m.id)) break; const c = this.spawnCanister(m.id, new THREE.Vector3().fromArray(m.p), new THREE.Quaternion().fromArray(m.q), m.l); c.hot = 1; c.drop(new THREE.Vector3().fromArray(m.v)); break; }
+      case 'canGone': { const c = this.items.find(i => i.id === m.id); if (c) this.removeItem(c); break; }
       case 'down': { const p = this.playerById(m.from); if (p) p.alive = false; this.checkWipe(); break; }
       case 'up': { const p = this.playerById(m.from); if (p) p.alive = true; break; }
       case 'win': this.endMission(true); break;
@@ -410,22 +626,32 @@ class Game {
       const id = Math.floor(s.pos.x * 7 + s.pos.z * 13);
       const broken = Math.abs(id) % 5 === 0;
       const flick = broken ? (Math.sin(this.time * 23 + id) > 0.6 || Math.random() < 0.05 ? 0.15 : 1) : 1 - Math.random() * 0.06;
-      l.intensity = (s.dim ? 7 : 18) * flick;
+      l.intensity = (s.dim ? 9 : 26) * flick;
     });
-    if (this.boltFlash > 0) { this.boltFlash -= dt * 6; this.boltLight.position.copy(this.boltFlashPos); }
-    const nb = this.bolts[this.bolts.length - 1];
-    if (nb) { this.boltLight.position.copy(nb.pos); this.boltLight.intensity = 14; } else this.boltLight.intensity = Math.max(0, this.boltFlash || 0) * 20;
+    // the knife blades glow radiant green and light their surroundings (one shared light: nearest knife)
+    let kb = null, kd = 1e9;
+    for (const it of this.items) { if (it.type !== 'knife') continue; const d = it.obj.position.distanceToSquared(h); if (d < kd) { kd = d; kb = it; } }
+    if (kb && kd < 64) { const tip = new THREE.Vector3(0, (kb.tipY + kb.bladeStartY) / 2, 0).applyMatrix4(kb.obj.matrixWorld); this.knifeLight.position.copy(tip); this.knifeLight.intensity = (2.6 + Math.sin(this.time * 47) * 0.35 + (Math.random() - .5) * 0.6) * (1 - kb.stain * 0.5); } else this.knifeLight.intensity = 0;
+    // 0.1 s muzzle flash + a moving light on each of the newest plasma bolts
+    if (this.boltFlash > 0) { this.boltFlash -= dt * 10; this.muzzleLight.position.copy(this.boltFlashPos); }
+    this.muzzleLight.intensity = Math.max(0, this.boltFlash || 0) * 30;
+    if (this.boltFlash > 0 && this.muzzleLight.color.g > .9) this.muzzleLight.intensity *= 0.35 + Math.random() * 0.4; // flickering SMG muzzle
+    const litBolts = this.bolts.filter(b => b.lit !== false);
+    this.boltLights.forEach((l, i) => { const b = litBolts[litBolts.length - 1 - i]; if (b) { l.color.setHex(b.kind === 'smg' ? 0x40ffd0 : 0xff7a20); l.position.copy(b.pos); l.intensity = 12 + Math.random() * 4; } else l.intensity = 0; });
   }
   loop(t, frame) {
     const dt = Math.min(0.05, this.clock.getDelta()); this.time += dt;
     if (this.state === 'loading' || !this.input) return;
     const P = this.player;
     P.update(dt, this.input);
-    if (this.state === 'lobby') this.lobby.update(dt, P, this.input);
+    if (this.state === 'lobby') { this.lobby.update(dt, P, this.input); Audio.setSpace('room'); }
     if (this.state === 'mission' && this.level) {
-      if (this.net.isHost && this.mission) this.mission.hostUpdate(dt);
-      this.enemies.update(dt);
-      this.updateBolts(dt); this.updateItems(dt); this.cull();
+      // hit-stop: freeze the world for a few frames on melee impact (head & hands keep tracking)
+      const wdt = this.hitStopT > 0 ? 0 : dt; this.hitStopT = Math.max(0, this.hitStopT - dt);
+      if (this.net.isHost && this.mission && wdt) this.mission.hostUpdate(wdt);
+      if (wdt) { this.enemies.update(wdt); this.updateBolts(wdt); }
+      this.updateItems(dt); this.hangarItems(); this.cull(); this.trackStillness(dt);
+      const seg = this.level.segmentAt(P.head.x, P.head.z); if (seg) Audio.setSpace(seg.kind === 'corridor' ? 'corridor' : 'room');
       // respawn downed player next to a living teammate
       if (!P.alive && P.downT > 12 && this.players.some(p => p.alive && !p.local) && !this.endT) {
         const mate = this.players.find(p => p.alive && !p.local);
@@ -436,7 +662,7 @@ class Game {
       if (!P.alive && this.roster.length === 1 && P.downT > 3 && !this.endT) this.broadcastEnd(false);
     }
     for (const r of this.remotes.values()) r.update(dt);
-    this.fx.update(dt); this.fx.updateDust(dt, P.head, this.time);
+    if (this.hitStopT <= 0) this.fx.update(dt); this.fx.updateDust(dt, P.head, this.time);
     this.updateLights(dt);
     this.sendPose(dt);
     Audio.updateListener(this.camera);
