@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>ECHOES OF THE HULL</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;800;900&family=Share+Tech+Mono&display=swap');
+  html, body { margin: 0; height: 100%; background: #030507; overflow: hidden; color: #cfe7e4; font-family: 'Share Tech Mono', monospace; }
+  #bg { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #vignette { position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at 50% 55%, rgba(0,0,0,0) 35%, rgba(0,0,0,.55) 75%, rgba(0,0,0,.92) 100%); }
+  #scan { position: fixed; inset: 0; pointer-events: none; opacity: .18;
+    background: repeating-linear-gradient(0deg, rgba(255,255,255,.06) 0 1px, transparent 1px 3px); }
+  #ui { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; text-align: center; }
+  h1 { font-family: 'Orbitron', sans-serif; font-weight: 900; margin: 0; letter-spacing: .18em;
+    font-size: clamp(34px, 7vw, 92px); color: #e8f4f2;
+    text-shadow: 0 0 18px rgba(255,140,40,.35), 0 0 2px #fff, 0 4px 0 #1a0d04; }
+  h1 span { color: #ff8a2a; }
+  .sub { letter-spacing: .5em; font-size: clamp(11px, 1.4vw, 15px); color: #7fb3ad; text-transform: uppercase; }
+  #enter { position: relative; font-family: 'Orbitron', sans-serif; font-weight: 800; font-size: clamp(16px, 2.2vw, 24px);
+    letter-spacing: .3em; padding: 22px 54px 22px 60px; color: #ffd9b0; cursor: pointer;
+    background: linear-gradient(180deg, rgba(40,22,8,.92), rgba(12,8,4,.95)); border: 2px solid #ff8a2a;
+    clip-path: polygon(16px 0, 100% 0, 100% calc(100% - 16px), calc(100% - 16px) 100%, 0 100%, 0 16px);
+    box-shadow: 0 0 40px rgba(255,120,20,.25) inset; transition: transform .15s, box-shadow .2s, color .2s; }
+  #enter:hover:not(:disabled) { transform: scale(1.04); color: #fff; box-shadow: 0 0 60px rgba(255,140,40,.5) inset; }
+  #enter:disabled { opacity: .55; cursor: wait; border-color: #6a4a2a; }
+  #enter::before { content: ''; position: absolute; left: 18px; top: 50%; width: 10px; height: 10px; margin-top: -5px;
+    background: #ff8a2a; box-shadow: 0 0 12px #ff8a2a; animation: blink 1.2s infinite; }
+  @keyframes blink { 50% { opacity: .15; } }
+  #bar { width: min(420px, 70vw); height: 4px; background: #10201f; position: relative; overflow: hidden; }
+  #bar i { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: linear-gradient(90deg, #2bd6c3, #ff8a2a); transition: width .2s; }
+  #status { font-size: 13px; color: #6f9e98; min-height: 1.2em; letter-spacing: .12em; }
+  #help { position: fixed; bottom: 16px; left: 0; right: 0; text-align: center; font-size: 12px; color: #4f7470; letter-spacing: .08em; line-height: 1.6; }
+  #help b { color: #8fbfb8; font-weight: normal; }
+  #game { position: fixed; inset: 0; display: none; }
+  #crosshair { position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: #ff8a2a; display: none; pointer-events: none; }
+</style>
+<script>
+  // show any startup error on the landing page so problems are visible on the headset
+  (function () {
+    function show(msg) { var s = document.getElementById('status'); if (s) { s.style.color = '#ff6a4a'; s.textContent = 'ERROR: ' + msg; } }
+    window.__showError = show;
+    window.addEventListener('error', function (e) { window.__realError = true; show((e.message || 'script error') + (e.filename ? ' (' + e.filename.split('/').pop() + ':' + e.lineno + ')' : '')); });
+    window.addEventListener('unhandledrejection', function (e) { window.__realError = true; show(e.reason && e.reason.message ? e.reason.message : String(e.reason)); });
+    setTimeout(function () { if (!window.__gameStarted && !window.__realError) show('Still waiting for the game scripts after 25s — slow connection, or a .js file is missing next to index.html.'); }, 25000);
+  })();
+</script>
+<script async src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<div id="vignette"></div><div id="scan"></div>
+<div id="ui">
+  <div class="sub">Derelict vessel // deck 7 // signal lost</div>
+  <h1>ECHOES <span>OF THE</span> HULL</h1>
+  <div class="sub">1 – 3 players · WebXR</div>
+  <button id="enter" disabled>ENTER THE HULL</button>
+  <div id="bar"><i></i></div>
+  <div id="status">Initialising hull systems…</div>
+</div>
+<div id="help">
+  <b>Left stick</b> move · <b>click left stick</b> sprint · <b>right stick</b> turn · <b>grip</b> grab / holster on chest · <b>trigger</b> fire · <b>A / X</b> flip knife grip · <b>B / Y</b> vent blaster<br>
+  Desktop preview: WASD + mouse · Shift sprint · click fire/stab · E/Q grab right/left · R flip grip · V vent
+</div>
+<div id="game"></div>
+<div id="crosshair"></div>
+<script type="module" src="background.js"></script>
+<script type="module">
+  // load the game with a dynamic import so the exact failing file / error is reported on screen
+  const show = m => window.__showError && window.__showError(m);
+  import('three').then(() => import('./main.js')).catch(e => {
+    window.__realError = true;
+    const msg = String(e && e.message || e);
+    if (/three/i.test(msg) || /jsdelivr/i.test(msg)) show('Could not download three.js from cdn.jsdelivr.net — check the internet connection / content blockers. (' + msg + ')');
+    else show(msg);
+  });
+</script>
+</body>
+</html>
